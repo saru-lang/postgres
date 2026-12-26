@@ -312,6 +312,10 @@ fn settings(ss: List[Setting], k: int) -> Bytes:
         return [0]
     return text(ss[k].name) + text(ss[k].value) + settings(ss, k + 1)
 
+# Says that no more commands come.
+fn goodbye() -> Bytes:
+    return "X\0\0\0\x04"
+
 # Asks whether the server knows TLS, before anything else.
 fn askTls() -> Bytes:
     return binary.asBig(8, 4) + binary.asBig(80877103, 4)

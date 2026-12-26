@@ -27,6 +27,12 @@ Feature: Commands
     When a program reads one row of many and goes on with something else
     Then the next command gets its own answer
 
+  @commands/late-refusal
+  Scenario: A command that is refused at its end has not succeeded
+    Given a constraint that the server checks after the rows went out
+    When a program adds a row that breaks it, and asks for this row
+    Then it learns the code and the text of the server instead of a success
+
   @commands/lost
   Scenario: A lost connection is told from a refusal
     Given a connection that the server has ended

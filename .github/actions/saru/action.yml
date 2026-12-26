@@ -5,8 +5,8 @@ runs:
   steps:
     - shell: bash
       env:
-        VERSION: 0.2.0
-        SHA256: 877d89e55f6b73a4a127d06933aa9c652f80475fd1c3c3cc6809e53cc9cdcdb3
+        VERSION: 0.3.0
+        SHA256: b3eeb2269e894b7176ba9af8c0815dd7228256f7e77dc65f62731a1510021848
       run: |
         archive="$RUNNER_TEMP/saru.tar.gz"
         curl -fsSL -o "$archive" "https://github.com/saru-lang/saru/releases/download/v$VERSION/saru-$VERSION-linux-x86-64.tar.gz"
@@ -17,5 +17,5 @@ runs:
     - uses: actions/cache@v6
       with:
         path: ~/.cache/saru
-        key: saru-0.2.0-${{ github.job }}-${{ hashFiles('**/*.sa') }}
-        restore-keys: saru-0.2.0-${{ github.job }}-
+        key: saru-0.3.0-${{ github.job }}-${{ hashFiles('**/*.sa') }}
+        restore-keys: saru-0.3.0-${{ github.job }}-

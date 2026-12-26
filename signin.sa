@@ -11,31 +11,33 @@ use std.errors
 use std.net
 use std.os
 use std.strconv
+use std.time
 
 const noWay = "08001"  # the code of SQL for a connection that does not come about
 const noEntry = "28000"  # and that for somebody who is not let in
-const longest = 0xffffffff  # milliseconds that net lets a connection take
 
 # What this side has said of the password: nothing yet, a text of its own that the server
 # has to use, or a proof, for which the server has to show another one.
 type Talk = Silent | Greeted(mine: Bytes) | Shown(signature: Bytes) | Settled
 
-# Connects to a place and signs in there. All of it together may take ms.
-fn joined(p: place.Place, ms: int) -> Result[Conn, driver.Problem]:
-    require 0 < ms and 0 <= p.port < 65536
+# Connects to a place and signs in there. All of it together may take limit.
+fn joined(p: place.Place, limit: time.Duration) -> Result[Conn, driver.Problem]:
+    require 0 <= p.port < 65536
     ensure result.value.did == [] if result is Ok else driver.possible(result.why)
-    match net.dialWithin(place.target(p), ms if ms < longest else longest):
+    match net.dialWithin(place.target(p), limit):
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
         case Ok(dialed):
             mut line = dialed
-            line.setTimeout(ms)
+            line.setTimeout(limit)
             if not p.safe:
-                return entered(line, p, ms)
+                return entered(line, p, limit)
             safe = try secured(line, p)
-            return entered(safe, p, ms)
+            return entered(safe, p, limit)
 
-fn entered(take line: net.Stream, p: place.Place, ms: int) -> Result[Conn, driver.Problem]:
+fn entered(
+    take line: net.Stream, p: place.Place, limit: time.Duration
+) -> Result[Conn, driver.Problem]:
     ensure result.value.did == [] if result is Ok else driver.possible(result.why)
     mut settings = [
         wire.Setting("user", p.user.clone()),
@@ -46,7 +48,7 @@ fn entered(take line: net.Stream, p: place.Place, ms: int) -> Result[Conn, drive
     ]
     if p.name != "":
         settings.push(wire.Setting("application_name", p.name.clone()))
-    mut c = Conn.over(line, ms)
+    mut c = Conn.over(line, limit)
     match wire.start(settings):
         case None:
             return Err(
@@ -65,23 +67,23 @@ fn secured(take line: net.Conn, p: place.Place) -> Result[net.SecureConn, driver
         case Ok:
             pass
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
     # Not a byte more is read, because what comes before the keys could be from anybody.
     mut said: Bytes = []
     match line.read(mut said, 1):
         case Ok(_):
             pass
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
     if said == "N":
         return Err(driver.Rejected(noWay, "the server has no TLS, which sslmode asks for"))
     if said != "S":
-        return Err(driver.Lost(errors.Garbled))
+        return Err(driver.Lost(errors.Garbled, None))
     match take net.securedWith(line, p.host, net.Terms([], trusted, None, None)):
         case Ok(safe):
             return Ok(safe)
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
 
 # The certificates in a file, or None without one.
 fn roots(path: Bytes) -> Result[Option[List[x509.Cert]], driver.Problem]:

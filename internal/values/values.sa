@@ -6,24 +6,24 @@ use std.strconv
 use std.strings
 use std.time
 
-pub impl sent(v: driver.Value) -> Option[wire.Arg]:
+pub impl sent(v: driver.Value) -> wire.Arg:
     match v:
         case driver.Null:
-            return Some(wire.Arg(0, false, None))
+            return wire.Arg(0, false, None)
         case driver.Bool(b):
-            return Some(wire.Arg(0, false, Some(strconv.formatBool(b))))
+            return wire.Arg(0, false, Some(strconv.formatBool(b)))
         case driver.Integer(n):
-            return Some(wire.Arg(0, false, Some(strconv.formatInt(n, 10))))
+            return wire.Arg(0, false, Some(strconv.formatInt(n, 10)))
         case driver.Real(x):
-            return Some(wire.Arg(0, false, Some(strconv.formatFloat(x))))
+            return wire.Arg(0, false, Some(strconv.formatFloat(x)))
         case driver.Text(s):
-            return Some(wire.Arg(0, false, Some(s.clone())))
+            return wire.Arg(0, false, Some(s.clone()))
         case driver.Blob(b):
-            return Some(wire.Arg(bytea, true, Some(b.clone())))
+            return wire.Arg(bytea, true, Some(b.clone()))
         case driver.Time(at):
-            if at < -furthest or at > furthest:
-                return None
-            return Some(wire.Arg(timestamptz, true, Some(signed((at - since) * 1000))))
+            return wire.Arg(
+                timestamptz, true, Some(signed(time.unix(at, time.microsecond) - since))
+            )
 
 # The last 8 bytes of a number, which may be below zero.
 fn signed(n: int) -> Bytes:
@@ -39,12 +39,12 @@ fn signed(n: int) -> Bytes:
     out.push(n % 256)
     return out
 
-pub impl allSent(vs: List[driver.Value]) -> Option[List[wire.Arg]]:
+pub impl allSent(vs: List[driver.Value]) -> List[wire.Arg]:
     mut out: List[wire.Arg] = []
     for i, v in vs:
-        invariant len(out) == i and all(sent(vs[k]) == Some(out[k]) for k in range(i))
-        out.push(try sent(v))
-    return Some(out)
+        invariant len(out) == i and all(sent(vs[k]) == out[k] for k in range(i))
+        out.push(sent(v))
+    return out
 
 pub impl read(kind: int, take c: wire.Cell) -> driver.Value:
     match take c:
@@ -63,21 +63,18 @@ proof integerComesBack(n: int):
 proof bytesComeBack(b: Bytes):
     hex.comesBack(b)
 
-proof timeComesBack(m: time.Moment):
-    s = time.formatRfc3339(m)
-    hasParts(m)
+proof timeComesBack(t: time.Time):
+    s = time.formatTime(t)
+    time.timeComesBack(t)
+    hasParts(s)
     isUsual(s[:10], s[11:len(s) - 1])
-    time.parseReadsFormat(m)
 
-lemma hasParts(m: time.Moment):
-    require time.isMoment(m) and m.offset == 0
-    ensure hasBoth(time.formatRfc3339(m))
-    s = time.formatRfc3339(m)
-    time.parseReadsFormat(m)
+lemma hasParts(s: Bytes):
+    require time.parseTime(s) is Some and len(s) > 0 and s[len(s) - 1] == 'Z'
+    ensure hasBoth(s)
     assert time.parseRfc3339(s) is Some
     assert len(s) >= 20
     assert s[10] == 'T'
-    assert s[len(s) - 1] == 'Z'
 
 # Whether a text has a day and a clock in UTC.
 fn hasBoth(s: Bytes) -> bool:
@@ -115,8 +112,7 @@ impl ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
     if kind == bytea and strings.hasPrefix(s, "\\x"):
         return Some(driver.Blob(try hex.decode(s[2:])))
     if kind == timestamp or kind == timestamptz:
-        m = try time.parseRfc3339(usual(s, kind == timestamptz))
-        return Some(driver.Time(time.unix(m)))
+        return Some(driver.Time(try time.parseTime(usual(s, kind == timestamptz))))
     return None
 
 impl short(s: Bytes) -> Bytes:
