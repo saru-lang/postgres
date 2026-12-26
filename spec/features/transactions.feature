@@ -16,3 +16,10 @@ Feature: Transactions
     Given a transaction in which a command has failed
     When a program commits it
     Then the commit fails
+
+  @transactions/refused
+  Scenario: A refused commit leaves the connection good
+    Given a transaction that breaks a constraint which the server checks at its end
+    When a program commits it
+    Then it learns the code and the text of the server
+    And the pool keeps the connection

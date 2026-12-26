@@ -20,8 +20,9 @@ const float8 = 701
 const timestamp = 1114
 const timestamptz = 1184
 
-const since = 946684800000  # the server counts from the year 2000 on
-const furthest = 9000000000000000  # no time that it knows is so far away, in milliseconds
+# In microseconds, as the server counts them.
+const since = 946684800000000  # it counts from the year 2000 on
+const furthest = 9000000000000000000  # no time that it knows is so far away
 
 # A number or a text goes as a text, whose type the server takes from the command. Bytes
 # and times have a type of their own, because a text could mean something else than they
@@ -43,7 +44,7 @@ fn sent(v: driver.Value) -> Option[wire.Arg]:
         case driver.Time(at):
             if not -furthest <= at <= furthest:
                 return None
-            return Some(wire.Arg(timestamptz, true, Some(binary.asBig((at - since) * 1000, 8))))
+            return Some(wire.Arg(timestamptz, true, Some(binary.asBig(at - since, 8))))
 
 fn allSent(vs: List[driver.Value]) -> Option[List[wire.Arg]]:
     return Some([sent(v).value for v in vs]) if all(sent(v) is Some for v in vs) else None
@@ -68,12 +69,12 @@ pub law bytesComeBack(b: Bytes):
     require all(0 <= c < 256 for c in b)
     ensure read(bytea, Some("\\x" + hex.encode(b))) == driver.Blob(b)
 
-pub law timeComesBack(m: time.Moment):
-    require time.isMoment(m) and m.offset == 0
-    s = time.formatRfc3339(m)
-    ensure read(timestamptz, Some(s[:10] + " " + s[11:len(s) - 1] + "+00"))
-        == driver.Time(time.unix(m))
-    ensure read(timestamp, Some(s[:10] + " " + s[11:len(s) - 1])) == driver.Time(time.unix(m))
+# From the second day of the year 1 to the last but one of the year 9999.
+pub law timeComesBack(t: int):
+    require -62135510400000000 <= t < 253402214400000000
+    s = time.formatRfc3339Micros(t, 0)
+    ensure read(timestamptz, Some(s[:10] + " " + s[11:len(s) - 1] + "+00")) == driver.Time(t)
+    ensure read(timestamp, Some(s[:10] + " " + s[11:len(s) - 1])) == driver.Time(t)
 
 fn ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
     if kind == boolean:
@@ -87,7 +88,7 @@ fn ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
     if kind == bytea and s[:2] == "\\x":
         return Some(driver.Blob(try hex.decode(s[2:])))
     if kind == timestamp or kind == timestamptz:
-        return Some(driver.Time(time.unix(try time.parseRfc3339(usual(s, kind == timestamptz)))))
+        return Some(driver.Time(try time.parseRfc3339Micros(usual(s, kind == timestamptz))))
     return None
 
 fn short(s: Bytes) -> Bytes:

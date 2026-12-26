@@ -12,7 +12,7 @@ The proofs do not cover PostgreSQL. What the server makes of a message is [teste
 
 ## Install
 
-It needs Saru 0.2.0. No version has been published yet, so clone it next to your program and add it from there:
+It needs a Saru that is newer than 0.2.0, built from [its repository](https://github.com/saru-lang/saru). No version has been published yet, so clone it next to your program and add it from there:
 
 ```sh
 git clone https://github.com/saru-lang/postgres.git
@@ -47,7 +47,9 @@ fn main(args: List[Bytes]) -> int:
             return 0
         case Err(driver.Rejected(code, text)):
             _ = os.output().write(f"{code}: {text}\n")
-        case Err(driver.Lost(_)):
+        case Err(driver.Lost(_, Some(said))):
+            _ = os.output().write(f"the server has ended the connection: {said.text}\n")
+        case Err(driver.Lost(_, None)):
             _ = os.output().write("the connection is lost\n")
         case Err(driver.Busy):
             _ = os.output().write("no connection is free\n")
@@ -82,11 +84,11 @@ Any other setting is refused. The driver signs in with SCRAM-SHA-256. It sends t
 | `Time` | `timestamp`, taken as UTC, and `timestamptz` |
 | `Text` | all others, such as `numeric` and `date`, and times that a `Time` cannot say, such as `infinity` |
 
-A `Time` counts milliseconds, so the microseconds of the server are cut off. The server takes the type of an argument from the command. Where that leaves it open, write it there, as in `$1::int`.
+A `Time` counts microseconds, as the server does, so a time that was read finds its row again. The server takes the type of an argument from the command. Where that leaves it open, write it there, as in `$1::int`.
 
 ## Limits
 
-- `COPY`, `LISTEN` and cancelling a command are not supported. When an answer takes longer than the limit of the pool, the connection is given up, and the server may go on with the command.
+- `COPY`, `LISTEN` and cancelling a command are not supported. When an answer takes longer than `answer` of `sql.Limits`, the connection is given up, and the server may go on with the command.
 - It does not sign in with MD5, GSSAPI, SSPI or client certificates, does not bind SCRAM to the TLS connection, and sends a password as it is, without SASLprep.
 - It connects over TCP, not through Unix sockets.
 - Each command is parsed by the server anew.

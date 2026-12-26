@@ -500,6 +500,8 @@ lemma nextSetting(s: Bytes, at: int, middle: int, end: int, rest: List[Setting])
     ensure settingsAt(s, at) == Some([Setting(s[at:middle], s[middle + 1:end])] + rest)
     pass
 
+pub impl goodbye() -> Bytes
+
 pub impl askTls() -> Bytes:
     mut out: Bytes = []
     binary.putBig32(mut out, 8)

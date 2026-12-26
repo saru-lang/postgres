@@ -23,7 +23,7 @@ pub impl sent(v: driver.Value) -> Option[wire.Arg]:
         case driver.Time(at):
             if at < -furthest or at > furthest:
                 return None
-            return Some(wire.Arg(timestamptz, true, Some(signed((at - since) * 1000))))
+            return Some(wire.Arg(timestamptz, true, Some(signed(at - since))))
 
 # The last 8 bytes of a number, which may be below zero.
 fn signed(n: int) -> Bytes:
@@ -63,21 +63,18 @@ proof integerComesBack(n: int):
 proof bytesComeBack(b: Bytes):
     hex.comesBack(b)
 
-proof timeComesBack(m: time.Moment):
-    s = time.formatRfc3339(m)
-    hasParts(m)
+proof timeComesBack(t: int):
+    s = time.formatRfc3339Micros(t, 0)
+    time.parseReadsMicros(t, 0)
+    hasParts(s)
     isUsual(s[:10], s[11:len(s) - 1])
-    time.parseReadsFormat(m)
 
-lemma hasParts(m: time.Moment):
-    require time.isMoment(m) and m.offset == 0
-    ensure hasBoth(time.formatRfc3339(m))
-    s = time.formatRfc3339(m)
-    time.parseReadsFormat(m)
+lemma hasParts(s: Bytes):
+    require time.parseRfc3339Micros(s) is Some and len(s) > 0 and s[len(s) - 1] == 'Z'
+    ensure hasBoth(s)
     assert time.parseRfc3339(s) is Some
     assert len(s) >= 20
     assert s[10] == 'T'
-    assert s[len(s) - 1] == 'Z'
 
 # Whether a text has a day and a clock in UTC.
 fn hasBoth(s: Bytes) -> bool:
@@ -115,8 +112,7 @@ impl ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
     if kind == bytea and strings.hasPrefix(s, "\\x"):
         return Some(driver.Blob(try hex.decode(s[2:])))
     if kind == timestamp or kind == timestamptz:
-        m = try time.parseRfc3339(usual(s, kind == timestamptz))
-        return Some(driver.Time(time.unix(m)))
+        return Some(driver.Time(try time.parseRfc3339Micros(usual(s, kind == timestamptz))))
     return None
 
 impl short(s: Bytes) -> Bytes:

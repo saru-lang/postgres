@@ -26,7 +26,7 @@ fn joined(p: place.Place, ms: int) -> Result[Conn, driver.Problem]:
     ensure result.value.did == [] if result is Ok else driver.possible(result.why)
     match net.dialWithin(place.target(p), ms if ms < longest else longest):
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
         case Ok(dialed):
             mut line = dialed
             line.setTimeout(ms)
@@ -65,23 +65,23 @@ fn secured(take line: net.Conn, p: place.Place) -> Result[net.SecureConn, driver
         case Ok:
             pass
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
     # Not a byte more is read, because what comes before the keys could be from anybody.
     mut said: Bytes = []
     match line.read(mut said, 1):
         case Ok(_):
             pass
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
     if said == "N":
         return Err(driver.Rejected(noWay, "the server has no TLS, which sslmode asks for"))
     if said != "S":
-        return Err(driver.Lost(errors.Garbled))
+        return Err(driver.Lost(errors.Garbled, None))
     match take net.securedWith(line, p.host, net.Terms([], trusted, None, None)):
         case Ok(safe):
             return Ok(safe)
         case Err(why):
-            return Err(driver.Lost(why))
+            return Err(driver.Lost(why, None))
 
 # The certificates in a file, or None without one.
 fn roots(path: Bytes) -> Result[Option[List[x509.Cert]], driver.Problem]:

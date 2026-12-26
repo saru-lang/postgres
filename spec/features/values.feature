@@ -5,6 +5,12 @@ Feature: Values
     When a program sends a truth value, a number, a text, bytes or a time and asks for it again
     Then it gets the same value
 
+  @values/found-again
+  Scenario: A time that was read finds its row again
+    Given a time with microseconds in a table
+    When a program reads it and asks for the rows with this time
+    Then it finds the row
+
   @values/no-value
   Scenario: A value that is not there is told from an empty one
     When a program asks for a value that is not there and for an empty one
