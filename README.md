@@ -84,7 +84,7 @@ Any other setting is refused. The driver signs in with SCRAM-SHA-256. It sends t
 | `Time` | `timestamp`, taken as UTC, and `timestamptz` |
 | `Text` | all others, such as `numeric` and `date`, and times that a `Time` cannot say, such as `infinity` |
 
-A `Time` counts microseconds, as the server does, so a time that was read finds its row again. The server takes the type of an argument from the command. Where that leaves it open, write it there, as in `$1::int`.
+The server keeps microseconds, and a `Time` that goes there loses what it has beyond them. So a time finds its row, whether the program wrote it or read it. The server takes the type of an argument from the command. Where that leaves it open, write it there, as in `$1::int`.
 
 ## Limits
 

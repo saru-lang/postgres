@@ -120,7 +120,9 @@ fn main(args: List[Bytes]) -> int:
 
 fn signsIn(s: Server) -> Result[Void, Bytes]:
     try same(first(pool(s), "select current_user, current_database()", []), "Text ann, Text shop")
-    named = poolAt(address(s, user, "sslmode=disable&application_name=a%20shop"), 1, 10000)
+    named = poolAt(
+        address(s, user, "sslmode=disable&application_name=a%20shop"), 1, 10 * time.second
+    )
     return same(first(named, "show application_name", []), "Text a shop")
 
 fn same(got: Bytes, want: Bytes) -> Result[Void, Bytes]:
@@ -161,7 +163,7 @@ fn valueText(v: driver.Value) -> Bytes:
         case driver.Blob(b):
             return f"Blob {hex.encode(b)}"
         case driver.Time(at):
-            return f"Time {at}"
+            return f"Time {time.formatTime(at)}"
 
 fn problemText(p: driver.Problem) -> Bytes:
     match p:
@@ -175,11 +177,11 @@ fn problemText(p: driver.Problem) -> Bytes:
             return f"Lost: {errors.text(why)}, {said.code} {said.text}"
 
 fn pool(s: Server) -> sql.Pool[postgres.Conn]:
-    return poolAt(address(s, user, "sslmode=disable"), 2, 10000)
+    return poolAt(address(s, user, "sslmode=disable"), 2, 10 * time.second)
 
-fn poolAt(at: Bytes, most: int, answer: int) -> sql.Pool[postgres.Conn]:
-    require 0 < most and 0 < answer < 1000000
-    return sql.Pool.new(at, sql.Limits(most, 10000, answer, 60000, 60000))
+fn poolAt(at: Bytes, most: int, answer: time.Duration) -> sql.Pool[postgres.Conn]:
+    require 0 < most
+    return sql.Pool.new(at, sql.Limits(most, 10 * time.second, answer, time.minute, time.minute))
 
 fn address(s: Server, who: Bytes, rest: Bytes) -> Bytes:
     return f"postgres://{who}@{s.place}/shop?{rest}"
@@ -189,22 +191,24 @@ fn goodbye(s: Server) -> Result[Void, Bytes]:
     left = "select sessions_abandoned from pg_stat_database where datname = 'shop'"
     before = first(p, left, [])
     who = first(
-        poolAt(address(s, user, "sslmode=disable"), 1, 10000), "select pg_backend_pid()::text", []
+        poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second),
+        "select pg_backend_pid()::text",
+        []
     )
     pid = driver.Text(strings.trimPrefix(who, "Text ").clone())
     for _ in range(50):
         there = first(p, "select count(*) from pg_stat_activity where pid = $1::int", [pid.clone()])
         if there == "Integer 0":
             return same(first(p, left, []), before)
-        _ = time.sleep(100)
+        _ = time.sleep(100 * time.millisecond)
     return Err("the server still has the connection")
 
 fn wrongPassword(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "ann:Secret", "sslmode=disable"), 1, 10000)
+    p = poolAt(address(s, "ann:Secret", "sslmode=disable"), 1, 10 * time.second)
     try same(
         first(p, "select 1", []), "Rejected 28P01 password authentication failed for user \"ann\""
     )
-    q = poolAt(address(s, "ann", "sslmode=disable"), 1, 10000)
+    q = poolAt(address(s, "ann", "sslmode=disable"), 1, 10 * time.second)
     return same(
         first(q, "select 1", []),
         "Rejected 28000 the server wants a password, and the address has none"
@@ -212,18 +216,22 @@ fn wrongPassword(s: Server) -> Result[Void, Bytes]:
 
 fn encrypted(s: Server) -> Result[Void, Bytes]:
     for mode in ["require", "verify-full"]:
-        p = poolAt(address(s, user, f"sslmode={mode}&sslrootcert={s.roots}"), 1, 10000)
+        p = poolAt(address(s, user, f"sslmode={mode}&sslrootcert={s.roots}"), 1, 10 * time.second)
         got = first(p, "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()", [])
         try same(got, "Bool true, Text TLSv1.3")
     return Ok
 
 fn untrusted(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, ""), 1, 10000)
+    p = poolAt(address(s, user, ""), 1, 10 * time.second)
     try same(first(p, "select 1", []), "Lost: the certificate is not good")
     match strings.cutLast(s.place, ":"):
         case Some(parts):
             other = Server(f"127.0.0.1:{parts.after}", s.roots.clone())
-            q = poolAt(address(other, user, f"sslmode=verify-full&sslrootcert={s.roots}"), 1, 10000)
+            q = poolAt(
+                address(other, user, f"sslmode=verify-full&sslrootcert={s.roots}"),
+                1,
+                10 * time.second
+            )
             return same(first(q, "select 1", []), "Lost: the certificate is not good")
         case None:
             return Err("the server has no port")
@@ -240,7 +248,7 @@ fn withPretended(says: List[Bytes], rest: Bytes, want: Bytes) -> Result[Bytes, B
         case Ok(l):
             place = l.addr().text()
             t = spawn pretend(l, says)
-            p = poolAt(f"postgres://ann:secret@{place}/shop?{rest}", 1, 1000)
+            p = poolAt(f"postgres://ann:secret@{place}/shop?{rest}", 1, time.second)
             got = first(p, "select 1", [])
             heard = t.wait()
             try same(got, want)
@@ -254,7 +262,7 @@ fn pretend(l: net.Listener, says: List[Bytes]) -> Bytes:
     match take l.accept():
         case Ok(conn):
             mut c = conn
-            c.setTimeout(5000)
+            c.setTimeout(5 * time.second)
             for say in says:
                 came = c.read(mut heard, 65536)
                 if came is Err:
@@ -268,14 +276,14 @@ fn pretend(l: net.Listener, says: List[Bytes]) -> Bytes:
     return heard
 
 fn plainPassword(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "plain:secret", "sslmode=disable"), 1, 10000)
+    p = poolAt(address(s, "plain:secret", "sslmode=disable"), 1, 10 * time.second)
     want = "Rejected 28000 the server wants the password itself, which goes over TLS only"
     try same(first(p, "select 1", []), want)
-    q = poolAt(address(s, "plain:secret", f"sslrootcert={s.roots}"), 1, 10000)
+    q = poolAt(address(s, "plain:secret", f"sslrootcert={s.roots}"), 1, 10 * time.second)
     return same(first(q, "select current_user", []), "Text plain")
 
 fn otherWays(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "old:secret", "sslmode=disable"), 1, 10000)
+    p = poolAt(address(s, "old:secret", "sslmode=disable"), 1, 10 * time.second)
     want = "Rejected 28000 the server wants a sign-in with MD5, which this driver does not know"
     return same(first(p, "select 1", []), want)
 
@@ -308,7 +316,7 @@ fn badAddresses() -> Result[Void, Bytes]:
     )
 
 fn badAddress(at: Bytes, why: Bytes) -> Result[Void, Bytes]:
-    return same(first(poolAt(at, 1, 1000), "select 1", []), f"Rejected 08001 {why}")
+    return same(first(poolAt(at, 1, time.second), "select 1", []), f"Rejected 08001 {why}")
 
 # Values
 
@@ -338,17 +346,23 @@ fn bothWays(s: Server) -> Result[Void, Bytes]:
         first(p, "select $1::bytea", [driver.Blob(bytes.clone())]), f"Blob {hex.encode(bytes)}"
     )
     try same(first(p, "select $1, length($1)", [driver.Blob("")]), "Blob , Integer 0")
-    for at in [0, 1798273800123456, 1798273800000001, -1, 946684799999999, -62135510400000000]:
+    whole = time.epoch + 1798273800123456 * time.microsecond
+    for at in [time.epoch, whole, time.epoch - time.microsecond, time.first, time.last]:
+        kept = time.floor(at, time.microsecond)
         got = first(p, "select $1, $1::timestamp at time zone 'utc' = $1", [driver.Time(at)])
-        try same(got, f"Time {at}, Bool true")
-        try same(first(p, "select $1::timestamp", [driver.Time(at)]), f"Time {at}")
+        try same(got, f"Time {time.formatTime(kept)}, Bool true")
+        try same(
+            first(p, "select $1::timestamp", [driver.Time(at)]), f"Time {time.formatTime(kept)}"
+        )
     try same(
-        first(p, "select timestamptz '2026-12-26 10:30:00.123456+02'", []), "Time 1798273800123456"
+        first(p, "select timestamptz '2026-12-26 10:30:00.123456+02'", []),
+        "Time 2026-12-26T08:30:00.123456Z"
     )
-    return same(
-        first(p, "select $1", [driver.Time(9000000000000000001)]),
-        "Rejected 22008 a time is out of the range of the server"
-    )
+    # A moment finds its row, whether it is the one that was written or what came back.
+    fine = whole + 789 * time.nanosecond
+    found = "select count(*) from (values ($1::timestamptz)) v(at) where at = $2"
+    try same(first(p, found, [driver.Time(fine), driver.Time(fine)]), "Integer 1")
+    return same(first(p, found, [driver.Time(fine), driver.Time(whole)]), "Integer 1")
 
 fn noValue(s: Server) -> Result[Void, Bytes]:
     p = pool(s)
@@ -506,7 +520,7 @@ fn unread(s: Server) -> Result[Void, Bytes]:
         case Err(why):
             return Err(problemText(why))
     # A pool keeps a connection only if little is left.
-    q = poolAt(address(s, user, "sslmode=disable"), 1, 10000)
+    q = poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second)
     kept = first(q, "select pg_backend_pid()", [])
     try same(begunOnly(q, 100), "Integer 1")
     try same(first(q, "select pg_backend_pid()", []), kept)
@@ -582,12 +596,12 @@ fn ended(p: sql.Pool[postgres.Conn], who: Bytes) -> Result[Void, Bytes]:
     return same(first(p, "select pg_terminate_backend($1::int, 5000)", [pid]), "Bool true")
 
 fn tooLong(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 1, 500)
+    p = poolAt(address(s, user, "sslmode=disable"), 1, 500 * time.millisecond)
     begun = time.ticks()
     try same(first(p, "select pg_sleep(20)", []), "Lost: it took too long")
     took = time.ticks() - begun
-    if took < 400 or took > 5000:
-        return Err(f"it took {took} ms")
+    if took < 400 * time.millisecond or took > 5 * time.second:
+        return Err(f"it took {time.formatDuration(took)}")
     return same(first(p, "select 1", []), "Integer 1")
 
 # Transactions
@@ -666,7 +680,7 @@ fn failed(s: Server) -> Result[Void, Bytes]:
     return same(said2, "Integer 1")
 
 fn commitRefused(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 1, 10000)
+    p = poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second)
     try family(p)
     before = first(p, "select pg_backend_pid()", [])
     try same(tried(p), broken)
@@ -690,7 +704,7 @@ fn tried(p: sql.Pool[postgres.Conn]) -> Bytes:
             return problemText(why)
 
 fn shared(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 4, 10000)
+    p = poolAt(address(s, user, "sslmode=disable"), 4, 10 * time.second)
     try table(p, "many", "n int, by int")
     mut ts: List[Coroutine[Bytes]] = []
     for i in range(200):
@@ -713,7 +727,7 @@ fn adds(p: sql.Pool[postgres.Conn], n: int) -> Bytes:
 
 fn replaced(s: Server) -> Result[Void, Bytes]:
     for mode in ["disable", f"verify-full&sslrootcert={s.roots}"]:
-        p = poolAt(address(s, user, f"sslmode={mode}"), 1, 10000)
+        p = poolAt(address(s, user, f"sslmode={mode}"), 1, 10 * time.second)
         who = first(p, "select pg_backend_pid()::text", [])
         try ended(pool(s), who)
         after = first(p, "select pg_backend_pid()::text", [])
@@ -723,13 +737,15 @@ fn replaced(s: Server) -> Result[Void, Bytes]:
 
 fn busy(s: Server) -> Result[Void, Bytes]:
     at = address(s, user, "sslmode=disable")
-    p = sql.Pool[postgres.Conn].new(at, sql.Limits(1, 200, 10000, 60000, 60000))
+    p = sql.Pool[postgres.Conn].new(
+        at, sql.Limits(1, 200 * time.millisecond, 10 * time.second, time.minute, time.minute)
+    )
     mut session = try opened(p)
     begun = time.ticks()
     try same(first(p, "select 1", []), "Busy")
     took = time.ticks() - begun
-    if took < 150 or took > 5000:
-        return Err(f"it took {took} ms")
+    if took < 150 * time.millisecond or took > 5 * time.second:
+        return Err(f"it took {time.formatDuration(took)}")
     # An answer may take longer than the wait for a connection.
     slow = rowOf(mut session, "select 1 from pg_sleep(0.5)")
     return same(slow, "Integer 1")

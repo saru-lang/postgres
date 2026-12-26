@@ -12,6 +12,7 @@ use std.net
 use std.outside
 use std.strconv
 use std.strings
+use std.time
 
 const piece = 65536  # how much is read at once
 const worth = 1048576  # how much of an answer that nobody wants is read to keep its connection
@@ -23,7 +24,7 @@ const endless = 0x4000000000000000
 # what it said of the last command, if that has failed.
 pub impl Conn:
     line: net.Stream
-    ms: int
+    limit: time.Duration
     came: Bytes
     at: int
     stage: Stage
@@ -92,7 +93,7 @@ pub impl Conn:
         return went
 
     pub impl reset(mut self) -> bool:
-        self.line.setTimeout(self.ms)
+        self.line.setTimeout(self.limit)
         settled = self.settle(worth)
         return settled is Ok and self.state == 'I'
 
@@ -112,7 +113,7 @@ pub impl Conn:
 
     pub impl close(mut self):
         if self.stage is not Gone:
-            self.line.setTimeout(self.ms)
+            self.line.setTimeout(self.limit)
             _ = self.line.write(wire.goodbye())
             self.line.sayEnd()
             self.stage = Gone
@@ -136,17 +137,17 @@ pub impl Conn:
                 case wire.Bad:
                     return false
 
-    pub impl connect(address: Bytes, ms: int) -> Result[Conn, driver.Problem]:
+    pub impl connect(address: Bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
         match place.read(address):
             case Ok(p):
-                return joined(p, ms)
+                return joined(p, limit)
             case Err(wrong):
                 return Err(driver.Rejected(noWay, wrong))
 
     # Over a line on which nothing was said yet.
-    fn over(take line: net.Stream, ms: int) -> Conn:
+    fn over(take line: net.Stream, limit: time.Duration) -> Conn:
         ensure result.did == []
-        return Conn(line, ms, [], 0, Busy, 0, [], [], 0, None, [])
+        return Conn(line, limit, [], 0, Busy, 0, [], [], 0, None, [])
 
     fn ask(
         mut self, command: Bytes, args: List[driver.Value]
@@ -196,7 +197,7 @@ pub impl Conn:
                 return Err(driver.Lost(errors.Closed, None))
             case Busy:
                 pass
-        self.line.setTimeout(self.ms)
+        self.line.setTimeout(self.limit)
         found = self.follow(true, endless, None)
         match take found:
             case Ok(Some(cells)):
@@ -220,7 +221,7 @@ pub impl Conn:
                 return Err(driver.Lost(errors.Closed, None))
             case Busy:
                 pass
-        self.line.setTimeout(self.ms)
+        self.line.setTimeout(self.limit)
         ended = self.follow(false, endless, None)
         match take ended:
             case Ok(_):
@@ -270,29 +271,24 @@ pub impl Conn:
     fn start(mut self, command: Bytes, args: List[driver.Value]) -> Result[Void, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
         ensure asksOnce(acts, command, args, result is Ok)
-        self.line.setTimeout(self.ms)
+        self.line.setTimeout(self.limit)
         settled = self.settle(endless)
         self.refused = None
         proof:
             before = acts
         try settled
-        match values.allSent(args):
+        sent = values.allSent(args)
+        match wire.request(command, sent):
             case None:
-                return Err(driver.Rejected("22008", "a time is out of the range of the server"))
-            case Some(sent):
-                match wire.request(command, sent):
-                    case None:
-                        return Err(
-                            driver.Rejected("54000", "the command is too long, or has a zero in it")
-                        )
-                    case Some(asked):
-                        self.stage = Busy
-                        self.kinds = []
-                        self.tag = []
-                        done = self.put(asked)
-                        proof:
-                            nothingThenOnce(before, acts[len(before):], asked, command, args)
-                        return done
+                return Err(driver.Rejected("54000", "the command is too long, or has a zero in it"))
+            case Some(asked):
+                self.stage = Busy
+                self.kinds = []
+                self.tag = []
+                done = self.put(asked)
+                proof:
+                    nothingThenOnce(before, acts[len(before):], asked, command, args)
+                return done
 
     # Reads what is left of an answer, if that is not more than most bytes.
     fn settle(mut self, most: int) -> Result[Void, driver.Problem]:
@@ -614,7 +610,7 @@ lemma nothingThenOnce(
     require asksNothing(a) and outside.sent(b) == [asked] and isRequest(asked, command, args)
     ensure asksOnce(a + b, command, args, true)
     apart(a, b)
-    wire.requestIsNoRefusal(command, values.allSent(args).value)
+    wire.requestIsNoRefusal(command, values.allSent(args))
     assert commandsIn([asked]) == [asked]
 
 fn refusal(fields: List[wire.Field]) -> driver.Problem:
