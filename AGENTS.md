@@ -1,6 +1,6 @@
 # postgres
 
-A driver for PostgreSQL in Saru, which programs use through `sql.Pool` of `std.database.sql`. Saru looks like Python and means something else, so read [its skill](https://github.com/saru-lang/saru/blob/v0.2.0/skills/saru/SKILL.md) before you write it.
+A driver for PostgreSQL in Saru, which programs use through `sql.Pool` of `std.database.sql`. Saru looks like Python and means something else, so read [its skill](https://github.com/saru-lang/saru/blob/v0.3.0/skills/saru/SKILL.md) before you write it.
 
 ## Which checks to run
 
@@ -21,6 +21,6 @@ The first proves the driver, and the second tests it with a real server. `saru c
 
 Types: none
 Stage: development
-Facts: no version is published yet
+Facts: a tag such as v0.1.0 is a version, which `saru add` takes
 Preview: none, because a package runs only within other programs
 Exceptions: none

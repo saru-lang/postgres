@@ -12,11 +12,10 @@ The proofs do not cover PostgreSQL. What the server makes of a message is [teste
 
 ## Install
 
-It needs a Saru that is newer than 0.2.0, built from [its repository](https://github.com/saru-lang/saru). No version has been published yet, so clone it next to your program and add it from there:
+It needs Saru 0.3.0 or later.
 
 ```sh
-git clone https://github.com/saru-lang/postgres.git
-saru add shop ../postgres
+saru add shop github.com/saru-lang/postgres
 ```
 
 ## Use
