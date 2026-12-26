@@ -33,7 +33,9 @@ fn main(args: List[Bytes]) -> int:
     if len(args) != 1:
         return 2
     db = sql.Pool[postgres.Conn].new(args[0], sql.usual())
-    match db.rows("select datname from pg_database where datname <> $1", [driver.Text("it's")], 100):
+    match db.rows(
+        "select datname from pg_database where datname <> $1", [driver.Text("it's")], 100
+    ):
         case Ok(rows):
             for row in rows:
                 for value in row:
