@@ -1,0 +1,21 @@
+name: Saru
+description: Installs the released saru, and keeps its proofs from one run to the next.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: 0.2.0
+        SHA256: 877d89e55f6b73a4a127d06933aa9c652f80475fd1c3c3cc6809e53cc9cdcdb3
+      run: |
+        archive="$RUNNER_TEMP/saru.tar.gz"
+        curl -fsSL -o "$archive" "https://github.com/saru-lang/saru/releases/download/v$VERSION/saru-$VERSION-linux-x86-64.tar.gz"
+        echo "$SHA256  $archive" | sha256sum -c
+        mkdir "$RUNNER_TEMP/saru"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/saru"
+        echo "$RUNNER_TEMP/saru" >> "$GITHUB_PATH"
+    - uses: actions/cache@v6
+      with:
+        path: ~/.cache/saru
+        key: saru-0.2.0-${{ github.job }}-${{ hashFiles('**/*.sa') }}
+        restore-keys: saru-0.2.0-${{ github.job }}-

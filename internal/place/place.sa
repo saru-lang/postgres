@@ -1,0 +1,56 @@
+use std.net.url
+use std.strings
+
+pub impl read(address: Bytes) -> Result[Place, Bytes]:
+    match url.parse(address):
+        case None:
+            return Err("the address is none that begins with postgres://")
+        case Some(u):
+            if u.scheme != "postgres" and u.scheme != "postgresql":
+                return Err("the address is none that begins with postgres://")
+            port = u.port.value if u.port is Some else 5432
+            if port < 0 or port > 65535:
+                return Err("the address has a port that does not exist")
+            mut user = url.decode(u.user, false)
+            mut password: Bytes = []
+            match strings.cut(u.user, ":"):
+                case Some(parts):
+                    user = url.decode(parts.before, false)
+                    password = url.decode(parts.after, false)
+                case None:
+                    pass
+            if user == "":
+                return Err("the address names no user")
+            mut database = url.decode(strings.trimPrefix(u.path, "/"), false)
+            if database == "":
+                database = user.clone()
+            mut p = Place(u.host.clone(), port, user, password, database, true, [], [])
+            fields = url.fields(u.query)
+            for f in fields:
+                invariant p.port == port and (p.safe or url.Field("sslmode", "disable") in fields)
+                wrong = change(mut p, f)
+                if wrong != "":
+                    return Err(wrong)
+            return Ok(p)
+
+# Does what a field of the address asks for. The result says what is wrong, or "".
+fn change(mut p: Place, f: url.Field) -> Bytes:
+    ensure p.port == old(p).port
+    ensure p.safe or not old(p).safe or f == url.Field("sslmode", "disable")
+    if f.name == "sslmode":
+        if f.value == "disable":
+            p.safe = false
+            return ""
+        if f.value == "require" or f.value == "verify-full":
+            p.safe = true
+            return ""
+        return f"sslmode is {f.value}, and not disable, require or verify-full"
+    if f.name == "sslrootcert":
+        p.roots = f.value.clone()
+        return ""
+    if f.name == "application_name":
+        p.name = f.value.clone()
+        return ""
+    return f"the address has {f.name}, which this driver does not know"
+
+pub impl target(p: Place) -> Bytes

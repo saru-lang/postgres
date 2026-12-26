@@ -1,0 +1,46 @@
+use std.crypto.hmac
+use std.crypto.pbkdf2
+use std.crypto.sha256
+use std.encoding.base64
+use std.strconv
+use std.strings
+
+pub impl hello(mine: Bytes) -> Bytes:
+    return f"n,,n=,r={mine}"
+
+impl challenge(said: Bytes) -> Option[Challenge]:
+    parts = strings.split(said, ',')
+    if len(parts) < 3:
+        return None
+    both = try strings.cutPrefix(parts[0], "r=")
+    salt = try base64.decode(try strings.cutPrefix(parts[1], "s="), base64.Standard)
+    rounds = try strings.cutPrefix(parts[2], "i=")
+    if not strconv.isNumber(rounds):
+        return None
+    return Some(Challenge(both.clone(), salt, strconv.number(rounds)))
+
+pub impl answer(password: Bytes, mine: Bytes, said: Bytes) -> Option[Answer]:
+    c = try challenge(said)
+    if len(c.both) <= len(mine)
+            or not strings.hasPrefix(c.both, mine)
+            or not 1 <= c.rounds <= mostRounds:
+        return None
+    salted = pbkdf2.key(sha256.new(), password, c.salt, c.rounds, 32)
+    end = f"c=biws,r={c.both}"
+    talk = f"n=,r={mine},{said},{end}"
+    return Some(answerTo(salted, end, talk))
+
+proof answersOnlyMine(password: Bytes, mine: Bytes, said: Bytes):
+    first = strings.split(said, ',')[0]
+    both = challenge(said).value.both
+    assert strings.hasPrefix(first, "r=") and both == first[2:]
+    assert first[:2] == "r=" and both[:len(mine)] == mine
+    assert first[:2 + len(mine)] == first[:2] + first[2:][:len(mine)]
+
+impl answerTo(salted: Bytes, end: Bytes, talk: Bytes) -> Answer:
+    key = hmac.hmac(sha256.new(), salted, "Client Key")
+    signed = hmac.hmac(sha256.new(), sha256.sha256(key), talk)
+    server = hmac.hmac(sha256.new(), hmac.hmac(sha256.new(), salted, "Server Key"), talk)
+    proven = base64.encode(mixed(key, signed), base64.Standard, true)
+    signature = base64.encode(server, base64.Standard, true)
+    return Answer(f"{end},p={proven}", f"v={signature}")

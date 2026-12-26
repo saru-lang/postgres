@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+uvx --from "git+https://github.com/saltbo/bstack@ef349a94661e623dafe981d81692feb0d6ffd88f#subdirectory=lint" bstack-lint
+saru fmt --check .
+saru fmt --check tests/live
+saru check .

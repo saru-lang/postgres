@@ -1,0 +1,73 @@
+# Signing in with SCRAM-SHA-256, after RFC 5802 and RFC 7677. Both sides show that they
+# know the password, and neither says it.
+
+use std.crypto.hmac
+use std.crypto.pbkdf2
+use std.crypto.sha256
+use std.encoding.base64
+use std.strconv
+use std.strings
+
+pub const way = "SCRAM-SHA-256"
+const mostRounds = 1000000  # more would keep the processor busy for longer than any server needs
+
+# What the server says to that.
+type Challenge(both: Bytes, salt: Bytes, rounds: int)
+
+# end is what this side says next, and signature what the server has to say then.
+pub type Answer(end: Bytes, signature: Bytes)
+
+# What this side says first. mine is a text that nobody can foresee, without a comma.
+# The server knows the user already.
+fn hello(mine: Bytes) -> Bytes:
+    return "n,," + bare(mine)
+
+fn bare(mine: Bytes) -> Bytes:
+    return "n=,r=" + mine
+
+fn challenge(said: Bytes) -> Option[Challenge]:
+    parts = strings.split(said, ',')
+    if len(parts) < 3:
+        return None
+    both = try strings.cutPrefix(parts[0], "r=")
+    salt = try base64.decode(try strings.cutPrefix(parts[1], "s="), base64.Standard)
+    rounds = try strings.cutPrefix(parts[2], "i=")
+    if not strconv.isNumber(rounds):
+        return None
+    return Some(Challenge(both, salt, strconv.number(rounds)))
+
+# None if the server says something else, or answers somebody else.
+fn answer(password: Bytes, mine: Bytes, said: Bytes) -> Option[Answer]:
+    c = try challenge(said)
+    if len(c.both) <= len(mine)
+            or not strings.hasPrefix(c.both, mine)
+            or not 1 <= c.rounds <= mostRounds:
+        return None
+    return Some(
+        answerTo(
+            pbkdf2.key(sha256.new(), password, c.salt, c.rounds, 32),
+            final(c.both),
+            bare(mine) + "," + said + "," + final(c.both)
+        )
+    )
+
+# An answer that somebody has recorded is of no use to them.
+pub law answersOnlyMine(password: Bytes, mine: Bytes, said: Bytes):
+    require answer(password, mine, said) is Some
+    ensure strings.hasPrefix(strings.split(said, ',')[0], "r=" + mine)
+
+# "biws" is "n,," in base64.
+fn final(both: Bytes) -> Bytes:
+    return "c=biws,r=" + both
+
+fn answerTo(salted: Bytes, end: Bytes, talk: Bytes) -> Answer:
+    key = hmac.hmac(sha256.new(), salted, "Client Key")
+    signed = hmac.hmac(sha256.new(), sha256.sha256(key), talk)
+    server = hmac.hmac(sha256.new(), hmac.hmac(sha256.new(), salted, "Server Key"), talk)
+    return Answer(
+        end + ",p=" + base64.encode(mixed(key, signed), base64.Standard, true),
+        "v=" + base64.encode(server, base64.Standard, true)
+    )
+
+fn mixed(a: Bytes, b: Bytes) -> Bytes:
+    return [a[i] ^ (b[i] if i < len(b) else 0) for i in range(len(a))]

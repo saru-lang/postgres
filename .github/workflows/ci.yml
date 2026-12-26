@@ -1,0 +1,71 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/saru
+      - run: saru fmt --check .
+      - run: saru fmt --check tests/live
+      - run: saru check .
+
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U postgres"
+          --health-interval 1s
+          --health-retries 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/saru
+      - run: saru build -o "$RUNNER_TEMP/live" tests/live
+      - name: Prepare the server
+        run: |
+          mkdir "$RUNNER_TEMP/certificates"
+          sh tests/certificates.sh "$RUNNER_TEMP/certificates"
+          docker cp "$RUNNER_TEMP/certificates" "$SERVER:/certificates"
+          docker cp tests/prepare.sh "$SERVER:/prepare.sh"
+          docker exec "$SERVER" chown -R postgres /certificates
+          docker exec -u postgres "$SERVER" sh -c 'sh /prepare.sh "$PGDATA" /certificates'
+        env:
+          SERVER: ${{ job.services.postgres.id }}
+      - run: >-
+          "$RUNNER_TEMP/live" localhost:5432 "$RUNNER_TEMP/certificates/ca.crt" report.xml
+      - if: failure()
+        run: docker logs "$SERVER"
+        env:
+          SERVER: ${{ job.services.postgres.id }}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report
+          path: report.xml
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: >-
+          uvx --from "git+https://github.com/saltbo/bstack@ef349a94661e623dafe981d81692feb0d6ffd88f#subdirectory=lint" bstack-lint
+          ${{ github.event_name == 'pull_request' && format('--base origin/{0}', github.base_ref) || '--all' }}
