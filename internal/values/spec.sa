@@ -1,0 +1,106 @@
+# How the values of std.database.sql.driver go to the server, and how what it sends
+# becomes one of them.
+
+use internal.wire
+use std.database.sql.driver
+use std.encoding.binary
+use std.encoding.hex
+use std.strconv
+use std.time
+
+# The numbers that the server has for types.
+const boolean = 16
+const bytea = 17
+const int8 = 20
+const int2 = 21
+const int4 = 23
+const oid = 26
+const float4 = 700
+const float8 = 701
+const timestamp = 1114
+const timestamptz = 1184
+
+const since = 946684800000  # the server counts from the year 2000 on
+const furthest = 9000000000000000  # no time that it knows is so far away, in milliseconds
+
+# A number or a text goes as a text, whose type the server takes from the command. Bytes
+# and times have a type of their own, because a text could mean something else than they
+# do. None if it is a time that the server cannot know.
+fn sent(v: driver.Value) -> Option[wire.Arg]:
+    match v:
+        case driver.Null:
+            return Some(wire.Arg(0, false, None))
+        case driver.Bool(b):
+            return Some(wire.Arg(0, false, Some(strconv.formatBool(b))))
+        case driver.Integer(n):
+            return Some(wire.Arg(0, false, Some(strconv.formatInt(n, 10))))
+        case driver.Real(x):
+            return Some(wire.Arg(0, false, Some(strconv.formatFloat(x))))
+        case driver.Text(s):
+            return Some(wire.Arg(0, false, Some(s)))
+        case driver.Blob(b):
+            return Some(wire.Arg(bytea, true, Some(b)))
+        case driver.Time(at):
+            if not -furthest <= at <= furthest:
+                return None
+            return Some(wire.Arg(timestamptz, true, Some(binary.asBig((at - since) * 1000, 8))))
+
+fn allSent(vs: List[driver.Value]) -> Option[List[wire.Arg]]:
+    return Some([sent(v).value for v in vs]) if all(sent(v) is Some for v in vs) else None
+
+# What a cell of a column of this type is. What the value cannot say, such as a time
+# that is infinite, is a text as the server wrote it.
+fn read(kind: int, c: wire.Cell) -> driver.Value:
+    match c:
+        case None:
+            return driver.Null
+        case Some(s):
+            known = ofKind(kind, s)
+            return driver.Text(s) if known is None else known.value
+
+# What the server writes for a value is read as this value.
+
+pub law integerComesBack(n: int):
+    require -0x8000000000000000 <= n <= 0x7fffffffffffffff
+    ensure read(int8, Some(strconv.formatInt(n, 10))) == driver.Integer(n)
+
+pub law bytesComeBack(b: Bytes):
+    require all(0 <= c < 256 for c in b)
+    ensure read(bytea, Some("\\x" + hex.encode(b))) == driver.Blob(b)
+
+pub law timeComesBack(m: time.Moment):
+    require time.isMoment(m) and m.offset == 0
+    s = time.formatRfc3339(m)
+    ensure read(timestamptz, Some(s[:10] + " " + s[11:len(s) - 1] + "+00"))
+        == driver.Time(time.unix(m))
+    ensure read(timestamp, Some(s[:10] + " " + s[11:len(s) - 1])) == driver.Time(time.unix(m))
+
+fn ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
+    if kind == boolean:
+        return Some(driver.Bool(s == "t")) if s == "t" or s == "f" else None
+    if kind in [int2, int4, int8, oid]:
+        n = strconv.parseInt(s, 10)
+        return Some(driver.Integer(n.value)) if n is Ok else None
+    if kind in [float4, float8]:
+        x = strconv.parseFloat(short(s))
+        return Some(driver.Real(x.value)) if x is Ok else None
+    if kind == bytea and s[:2] == "\\x":
+        return Some(driver.Blob(try hex.decode(s[2:])))
+    if kind == timestamp or kind == timestamptz:
+        return Some(driver.Time(time.unix(try time.parseRfc3339(usual(s, kind == timestamptz)))))
+    return None
+
+fn short(s: Bytes) -> Bytes:
+    return "Inf" if s == "Infinity" else "-Inf" if s == "-Infinity" else s
+
+# As in 2026-12-23T19:04:05.25Z for 2026-12-23 19:04:05.25+00. Without a zone it is a
+# time in UTC.
+fn usual(s: Bytes, zoned: bool) -> Bytes:
+    if len(s) < 11 or s[10] != ' ':
+        return ""
+    if not zoned:
+        return s[:10] + "T" + s[11:] + "Z"
+    at = len(s) - 3
+    if at < 11 or s[at] != '+' and s[at] != '-':
+        return s[:10] + "T" + s[11:]
+    return s[:10] + "T" + s[11:at] + ("Z" if s[at:] == "+00" else s[at:] + ":00")
