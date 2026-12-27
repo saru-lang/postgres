@@ -1,90 +1,82 @@
-# A driver for PostgreSQL. sql.Pool[postgres.Conn] of std.database.sql has connections of
-# this kind, with an address such as
-#
-#   postgres://ann:secret@db.example.com:5432/shop?sslmode=verify-full
-#
-# Without sslmode, it is require. The certificate of the server is checked with both.
+use internal::place
+use internal::values
+use internal::wire
+use std::sql::driver
+use std::time
 
-use internal.values
-use internal.wire
-use std.database.sql.driver
-use std.outside
-use std.strconv
-use std.strings
-
-# A connection. did has all its steps, as driver.Conn wants them.
-#
-# What the server refuses while a connection is made is Rejected as well, with the code
-# and the text that it gives. The codes 08001 and 28000 may also come from this side.
-type Conn(ghost did: List[driver.Step]) implements driver.Conn:
+# The certificate of the server is checked unless the address has sslmode=disable, which is only
+# tested. What the server refuses is Rejected with the code and the text that it gives. The driver
+# itself rejects with 08001 what it cannot connect to, with 28000 a sign-in that it does not go on
+# with, with 54000 a command that no server takes, and with 0A000 one that copies.
+type Conn(ghost did: List[driver.Step]) implements driver.Connection:
     pub fn steps(self) -> List[driver.Step]:
         return self.did
 
+    fn connect(address: bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
+        ensure effects.connects() <= 1
+        ensure place.read(address) is Err implies result is Err and effects == []
+
     fn query(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[List[Bytes], driver.Problem]:
-        ensure asksOnce(acts, command, args, result is Ok)
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[List[bytes], driver.Problem]:
+        ensure asksOnce(effects, command, args, result is Ok)
 
     fn next(mut self, mut row: List[driver.Value]) -> Result[bool, driver.Problem]:
-        ensure asksNothing(acts)
+        ensure asksNothing(effects)
 
-    # Reads the answer to its end, however long it is.
     fn finish(mut self) -> Result[Void, driver.Problem]:
-        ensure asksNothing(acts)
+        ensure asksNothing(effects)
 
     fn exec(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[driver.Done, driver.Problem]:
-        ensure asksOnce(acts, command, args, result is Ok)
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[driver.Changes, driver.Problem]:
+        ensure asksOnce(effects, command, args, result is Ok)
 
     fn begin(mut self, level: driver.Level, readOnly: bool) -> Result[Void, driver.Problem]:
-        ensure asksOnce(acts, beginning(level, readOnly), [], result is Ok)
+        ensure asksOnce(effects, beginning(level, readOnly), [], result is Ok)
 
-    # Fails with 25P02 if the transaction had failed before, because the server then
-    # undoes it.
+    # It fails with 25P02 if the transaction had failed before, because the server then undoes it.
     fn commit(mut self) -> Result[Void, driver.Problem]:
-        ensure asksOnce(acts, "COMMIT", [], result is Ok)
+        ensure asksOnce(effects, "COMMIT", [], result is Ok)
 
     fn rollback(mut self) -> Result[Void, driver.Problem]:
-        ensure asksOnce(acts, "ROLLBACK", [], result is Ok)
+        ensure asksOnce(effects, "ROLLBACK", [], result is Ok)
 
-    # It is false also if a transaction is still open, or if more is left than is worth
-    # waiting for.
+    # That it is false while a transaction is open, or if too much is left to read, is only tested.
     fn reset(mut self) -> bool:
-        ensure asksNothing(acts)
+        ensure asksNothing(effects)
 
     fn isAlive(mut self) -> bool:
-        ensure asksNothing(acts)
+        ensure asksNothing(effects)
 
     fn close(mut self):
-        ensure outside.sent(acts) == [] or outside.sent(acts) == [wire.goodbye()]
+        ensure effects.sent() == [] or effects.sent() == [wire.goodbye()]
 
-# Whether this command went to the server, once and with nothing else, or not at all if it
-# did not have to. wire.commandStays says what the server reads in it.
-fn asksOnce(acts: List[outside.Act], command: Bytes, args: List[driver.Value], must: bool) -> bool:
-    asked = commandsIn(outside.sent(acts))
+fn asksOnce(
+    effects: List[effects.Effect], command: bytes, args: List[driver.Value], must: bool
+) -> bool:
+    asked = commandsIn(effects.sent())
     return all(isRequest(s, command, args) for s in asked)
         and len(asked) <= 1
         and (must implies len(asked) == 1)
 
-# Without the answers to a server that waits for data to copy.
-fn commandsIn(sent: List[Bytes]) -> List[Bytes]:
+fn commandsIn(sent: List[bytes]) -> List[bytes]:
     decreases len(sent)
     if len(sent) == 0:
         return []
     last = sent[len(sent) - 1]
     return commandsIn(sent[:len(sent) - 1]) + ([] if last == wire.refuseCopy() else [last])
 
-fn isRequest(s: Bytes, command: Bytes, args: List[driver.Value]) -> bool:
+fn isRequest(s: bytes, command: bytes, args: List[driver.Value]) -> bool:
     return wire.request(command, values.allSent(args)) == Some(s)
 
-fn asksNothing(acts: List[outside.Act]) -> bool:
-    return commandsIn(outside.sent(acts)) == []
+fn asksNothing(effects: List[effects.Effect]) -> bool:
+    return commandsIn(effects.sent()) == []
 
-fn beginning(level: driver.Level, readOnly: bool) -> Bytes:
+fn beginning(level: driver.Level, readOnly: bool) -> string:
     kind = " READ ONLY" if readOnly else " READ WRITE"
     match level:
-        case driver.Usual:
+        case driver.Default:
             return "BEGIN" + kind
         case driver.ReadCommitted:
             return "BEGIN ISOLATION LEVEL READ COMMITTED" + kind
@@ -93,11 +85,14 @@ fn beginning(level: driver.Level, readOnly: bool) -> Bytes:
         case driver.Serializable:
             return "BEGIN ISOLATION LEVEL SERIALIZABLE" + kind
 
-# How many rows a command changed, from what the server says at its end, such as
-# "INSERT 0 5" and "UPDATE 3". "SELECT 7" has changed none.
-fn changedBy(tag: Bytes) -> int:
-    words = strings.fields(tag)
+fn changedBy(tag: bytes) -> int:
+    words = tag.words()
     if len(words) < 2 or not words[0] in ["INSERT", "UPDATE", "DELETE", "MERGE"]:
         return 0
     last = words[len(words) - 1]
-    return strconv.number(last) if strconv.isNumber(last) else 0
+    return int.fromDigits(last) if int.areDigits(last) else 0
+
+law onlyChangesAreCounted():
+    ensure changedBy("INSERT 0 5") == 5
+        and changedBy("UPDATE 3") == 3
+        and changedBy("SELECT 7") == 0

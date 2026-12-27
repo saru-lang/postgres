@@ -1,46 +1,46 @@
-use internal.place
-use internal.scram
-use internal.values
-use internal.wire
-use std.crypto.hmac
-use std.crypto.rand
-use std.database.sql.driver
-use std.encoding.base64
-use std.encoding.binary
-use std.errors
-use std.net
-use std.outside
-use std.strconv
-use std.strings
-use std.time
+use internal::place
+use internal::scram
+use internal::values
+use internal::wire
+use std::crypto::hmac
+use std::encoding::base64
+use std::encoding::binary
+use std::errors
+use std::net
+use std::random
+use std::sql::driver
+use std::time
 
-const piece = 65536  # how much is read at once
-const worth = 1048576  # how much of an answer that nobody wants is read to keep its connection
-const endless = 0x4000000000000000
+const readSize = 65536
+const mostWorthReading = 1048576
+const unlimited = 0x4000000000000000
 
-# came is what the server sent, up to at used already, and size how long its last message
-# was. kinds are the types of the columns of the answer, and tag is what the server said
-# at its end. state is what it said of the transaction when it was last idle. refused is
-# what it said of the last command, if that has failed.
 pub impl Conn:
     line: net.Stream
     limit: time.Duration
-    came: Bytes
-    at: int
+    received: bytes
+    used: int
     stage: Stage
-    state: int
+    status: int
     kinds: List[int]
-    tag: Bytes
-    size: int
-    refused: Option[driver.Said]
+    tag: bytes
+    lastSize: int
+    refused: Option[driver.Notice]
     ghost did: List[driver.Step]
 
     represents Conn(self.did)
-    invariant 0 <= self.at <= len(self.came) and 0 <= self.size <= wire.mostSize + 1
+    invariant 0 <= self.used <= len(self.received) and 0 <= self.lastSize <= wire.mostSize + 1
+
+    pub impl connect(address: bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
+        match place.read(address):
+            case Ok(target):
+                return joined(target, limit)
+            case Err(wrong):
+                return Err(driver.Rejected(cannotConnect, wrong))
 
     pub impl query(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[List[Bytes], driver.Problem]:
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[List[bytes], driver.Problem]:
         names = self.ask(command, args)
         self.note(names)
         proof:
@@ -63,8 +63,8 @@ pub impl Conn:
         return went
 
     pub impl exec(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[driver.Done, driver.Problem]:
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[driver.Changes, driver.Problem]:
         done = self.changed(command, args)
         self.note(done)
         proof:
@@ -72,21 +72,21 @@ pub impl Conn:
         return done
 
     pub impl begin(mut self, level: driver.Level, readOnly: bool) -> Result[Void, driver.Problem]:
-        went = self.passed(beginning(level, readOnly), "BEGIN")
+        went = self.runExpecting(beginning(level, readOnly), "BEGIN")
         self.note(went)
         proof:
             self.did = self.did + [driver.Began(level, readOnly, went)]
         return went
 
     pub impl commit(mut self) -> Result[Void, driver.Problem]:
-        went = self.passed("COMMIT", "COMMIT")
+        went = self.runExpecting("COMMIT", "COMMIT")
         self.note(went)
         proof:
             self.did = self.did + [driver.Committed(went)]
         return went
 
     pub impl rollback(mut self) -> Result[Void, driver.Problem]:
-        went = self.passed("ROLLBACK", "ROLLBACK")
+        went = self.runExpecting("ROLLBACK", "ROLLBACK")
         self.note(went)
         proof:
             self.did = self.did + [driver.RolledBack(went)]
@@ -94,18 +94,18 @@ pub impl Conn:
 
     pub impl reset(mut self) -> bool:
         self.line.setTimeout(self.limit)
-        settled = self.settle(worth)
-        return settled is Ok and self.state == 'I'
+        settled = self.settle(mostWorthReading)
+        return settled is Ok and self.status == wire.idle
 
     pub impl isAlive(mut self) -> bool:
         if self.stage is not Idle:
             return false
         self.tidy()
         proof:
-            before = acts
-        open = self.line.arrived(mut self.came)
+            before = effects
+        open = self.line.readAvailable(mut self.received)
         proof:
-            nothingTwice(before, acts[len(before):])
+            nothingTwice(before, effects[len(before):])
         quiet = self.isQuiet()
         if not open or not quiet:
             self.stage = Gone
@@ -115,21 +115,22 @@ pub impl Conn:
         if self.stage is not Gone:
             self.line.setTimeout(self.limit)
             _ = self.line.write(wire.goodbye())
-            self.line.sayEnd()
+            self.line.closeNotify()
             self.stage = Gone
 
-    # Whether all that came while nobody asked can be left alone, as a notice can.
     fn isQuiet(mut self) -> bool:
-        ensure self.did == old(self).did and acts == []
+        ensure self.did == old(self).did and effects == []
         while true:
-            invariant self.did == old(self).did and 0 <= self.at <= len(self.came) and acts == []
-            invariant 0 <= self.size <= wire.mostSize + 1
-            decreases len(self.came) - self.at
-            match wire.found(self.came[self.at:]):
+            invariant self.did == old(self).did
+                and 0 <= self.used <= len(self.received)
+                and effects == []
+            invariant 0 <= self.lastSize <= wire.mostSize + 1
+            decreases len(self.received) - self.used
+            match wire.found(self.received[self.used:]):
                 case wire.Message(kind, end):
-                    match wire.reply(kind, self.came[self.at + 5:self.at + end]):
+                    match wire.reply(kind, self.received[self.used + 5:self.used + end]):
                         case Some(wire.Aside):
-                            self.at += end
+                            self.used += end
                         case _:
                             return false
                 case wire.More:
@@ -137,74 +138,66 @@ pub impl Conn:
                 case wire.Bad:
                     return false
 
-    pub impl connect(address: Bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
-        match place.read(address):
-            case Ok(p):
-                return joined(p, limit)
-            case Err(wrong):
-                return Err(driver.Rejected(noWay, wrong))
-
-    # Over a line on which nothing was said yet.
-    fn over(take line: net.Stream, limit: time.Duration) -> Conn:
+    fn over(move line: net.Stream, limit: time.Duration) -> Conn:
         ensure result.did == []
-        return Conn(line, limit, [], 0, Busy, 0, [], [], 0, None, [])
+        return Conn(line, limit, [], 0, Answering, 0, [], [], 0, None, [])
 
     fn ask(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[List[Bytes], driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksOnce(acts, command, args, result is Ok)
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[List[bytes], driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksOnce(effects, command, args, result is Ok)
         try self.start(command, args)
         proof:
-            before = acts
+            before = effects
         reply = self.hear()
         proof:
-            onceThenNothing(before, acts[len(before):], command, args)
-            asked = acts
-        match take reply:
+            onceThenNothing(before, effects[len(before):], command, args)
+            asked = effects
+        match move reply:
             case Ok(wire.Columns(columns)):
-                mut names: List[Bytes] = []
-                for c in columns:
-                    invariant self.did == old(self).did and 0 <= self.at <= len(self.came)
-                    invariant 0 <= self.size <= wire.mostSize + 1
-                    names.push(c.name.clone())
-                    self.kinds.push(c.kind)
+                mut names: List[bytes] = []
+                for column in columns:
+                    invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+                    invariant 0 <= self.lastSize <= wire.mostSize + 1
+                    names.push(column.name.clone())
+                    self.kinds.push(column.kind)
                 return Ok(names)
             case Ok(wire.NoColumns):
                 return Ok([])
             case Ok(wire.Failed(fields)):
-                ended = self.follow(false, endless, Some(self.problem(fields)))
+                ended = self.follow(false, unlimited, Some(self.problem(fields)))
                 proof:
-                    onceThenNothing(asked, acts[len(asked):], command, args)
-                match take ended:
+                    onceThenNothing(asked, effects[len(asked):], command, args)
+                match move ended:
                     case Ok(_):
-                        return Err(driver.Lost(errors.Garbled, None))
+                        return Err(driver.Lost(errors.Malformed, None))
                     case Err(why):
                         return Err(why)
             case Ok(_):
-                return Err(driver.Lost(errors.Garbled, None))
+                return Err(driver.Lost(errors.Malformed, None))
             case Err(why):
                 return Err(why)
 
     fn nextRow(mut self, mut row: List[driver.Value]) -> Result[bool, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksNothing(effects)
         match self.stage:
             case Idle:
                 try self.outcome()
                 return Ok(false)
             case Gone:
                 return Err(driver.Lost(errors.Closed, None))
-            case Busy:
+            case Answering:
                 pass
         self.line.setTimeout(self.limit)
-        found = self.follow(true, endless, None)
-        match take found:
+        found = self.follow(true, unlimited, None)
+        match move found:
             case Ok(Some(cells)):
                 if len(cells) != len(self.kinds):
-                    return Err(driver.Lost(errors.Garbled, None))
-                for i, c in cells:
-                    row.push(values.read(self.kinds[i], c.clone()))
+                    return Err(driver.Lost(errors.Malformed, None))
+                for i, cell in cells:
+                    row.push(values.read(self.kinds[i], cell.clone()))
                 return Ok(true)
             case Ok(None):
                 return Ok(false)
@@ -212,27 +205,26 @@ pub impl Conn:
                 return Err(why)
 
     fn finished(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksNothing(effects)
         match self.stage:
             case Idle:
                 return self.outcome()
             case Gone:
                 return Err(driver.Lost(errors.Closed, None))
-            case Busy:
+            case Answering:
                 pass
         self.line.setTimeout(self.limit)
-        ended = self.follow(false, endless, None)
-        match take ended:
+        ended = self.follow(false, unlimited, None)
+        match move ended:
             case Ok(_):
                 return Ok
             case Err(why):
                 return Err(why)
 
-    # How the last command went, once its answer has ended.
     fn outcome(self) -> Result[Void, driver.Problem]:
-        ensure result is Ok or driver.possible(result.why)
-        ensure acts == []
+        ensure result is Ok or result.why.isPossible()
+        ensure effects == []
         match self.refused:
             case Some(said):
                 return Err(driver.Rejected(said.code.clone(), said.text.clone()))
@@ -240,90 +232,86 @@ pub impl Conn:
                 return Ok
 
     fn changed(
-        mut self, command: Bytes, args: List[driver.Value]
-    ) -> Result[driver.Done, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksOnce(acts, command, args, result is Ok)
+        mut self, command: string, args: List[driver.Value]
+    ) -> Result[driver.Changes, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksOnce(effects, command, args, result is Ok)
         try self.start(command, args)
         proof:
-            before = acts
-        ended = self.follow(false, endless, None)
+            before = effects
+        ended = self.follow(false, unlimited, None)
         proof:
-            onceThenNothing(before, acts[len(before):], command, args)
-        match take ended:
+            onceThenNothing(before, effects[len(before):], command, args)
+        match move ended:
             case Ok(_):
-                return Ok(driver.Done(changedBy(self.tag), None))
+                return Ok(driver.Changes(changedBy(self.tag), None))
             case Err(why):
                 return Err(why)
 
-    # Runs a command at whose end the server has to say this word.
-    fn passed(mut self, command: Bytes, word: Bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksOnce(acts, command, [], result is Ok)
+    fn runExpecting(mut self, command: string, expectedTag: bytes) -> Result[Void, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksOnce(effects, command, [], result is Ok)
         _ = try self.changed(command, [])
-        if self.tag != word:
+        if self.tag != expectedTag:
             return Err(
                 driver.Rejected("25P02", "the transaction had failed, so the server has undone it")
             )
         return Ok
 
-    # Sends a command, after what is left of an earlier answer.
-    fn start(mut self, command: Bytes, args: List[driver.Value]) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksOnce(acts, command, args, result is Ok)
+    fn start(mut self, command: string, args: List[driver.Value]) -> Result[Void, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksOnce(effects, command, args, result is Ok)
         self.line.setTimeout(self.limit)
-        settled = self.settle(endless)
+        settled = self.settle(unlimited)
         self.refused = None
         proof:
-            before = acts
+            before = effects
         try settled
         sent = values.allSent(args)
         match wire.request(command, sent):
             case None:
                 return Err(driver.Rejected("54000", "the command is too long, or has a zero in it"))
             case Some(asked):
-                self.stage = Busy
+                self.stage = Answering
                 self.kinds = []
                 self.tag = []
                 done = self.put(asked)
                 proof:
-                    nothingThenOnce(before, acts[len(before):], asked, command, args)
+                    nothingThenOnce(before, effects[len(before):], asked, command, args)
                 return done
 
-    # Reads what is left of an answer, if that is not more than most bytes.
     fn settle(mut self, most: int) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksNothing(effects)
         match self.stage:
             case Idle:
                 return Ok
             case Gone:
                 return Err(driver.Lost(errors.Closed, None))
-            case Busy:
+            case Answering:
                 pass
         left = self.follow(false, most, None)
-        match take left:
+        match move left:
             case Err(driver.Lost(why, said)):
                 return Err(driver.Lost(why, said))
             case _:
                 return Ok
 
-    # Reads up to the next row if one is wanted, or else to the end of the answer, where
-    # the result is None. given is a failure that is known already.
     fn follow(
-        mut self, wanted: bool, most: int, take given: Option[driver.Problem]
+        mut self, wantsRow: bool, most: int, move known: Option[driver.Problem]
     ) -> Result[Option[List[wire.Cell]], driver.Problem]:
-        require given is None or driver.possible(given.value)
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure result is Ok implies given is None
-        ensure asksNothing(acts)
-        mut wrong = given
+        require known is None or known.value.isPossible()
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok implies known is None
+        ensure asksNothing(effects)
+        mut wrong = known
         mut left = most
         while true:
-            invariant self.did == old(self).did and (wrong is None or driver.possible(wrong.value))
-            invariant 0 <= self.at <= len(self.came) and 0 <= self.size <= wire.mostSize + 1
-            invariant given is None or wrong is Some
-            invariant asksNothing(acts)
+            invariant self.did == old(self).did and (wrong is None or wrong.value.isPossible())
+            invariant 0 <= self.used <= len(self.received)
+                and 0 <= self.lastSize <= wire.mostSize + 1
+            invariant known is None or wrong is Some
+            invariant asksNothing(effects)
             match wrong:
                 case Some(driver.Lost(why, said)):
                     return Err(driver.Lost(why, said.clone()))
@@ -332,14 +320,14 @@ pub impl Conn:
             if left <= 0:
                 return Err(driver.Lost(errors.TooLong, None))
             proof:
-                before = acts
+                before = effects
             reply = self.hear()
             proof:
-                nothingTwice(before, acts[len(before):])
-            left -= self.size
-            match take reply:
+                nothingTwice(before, effects[len(before):])
+            left -= self.lastSize
+            match move reply:
                 case Ok(wire.Row(cells)):
-                    if wanted and wrong is None:
+                    if wantsRow and wrong is None:
                         return Ok(Some(cells))
                 case Ok(wire.Complete(tag)):
                     self.tag = tag
@@ -348,17 +336,17 @@ pub impl Conn:
                         wrong = Some(self.problem(fields))
                 case Ok(wire.CopyIn):
                     proof:
-                        asked = acts
+                        asked = effects
                     refused = self.refuse()
                     proof:
-                        nothingTwice(asked, acts[len(asked):])
+                        nothingTwice(asked, effects[len(asked):])
                     try refused
                 case Ok(wire.CopyOut):
                     wrong = Some(driver.Rejected("0A000", "this driver does not copy"))
                 case Ok(wire.Ready(state)):
                     self.stage = Idle
-                    self.state = state
-                    match take wrong:
+                    self.status = state
+                    match move wrong:
                         case Some(why):
                             return Err(why)
                         case None:
@@ -366,183 +354,189 @@ pub impl Conn:
                 case Ok(wire.Empty | wire.NoColumns | wire.Columns(_)):
                     pass
                 case Ok(_):
-                    return Err(driver.Lost(errors.Garbled, None))
+                    return Err(driver.Lost(errors.Malformed, None))
                 case Err(why):
                     return Err(why)
 
-    # What the server says is wrong. After what is fatal, it closes the connection.
     fn problem(self, fields: List[wire.Field]) -> driver.Problem:
-        ensure driver.possible(result)
-        grade = wire.part(fields, 'V')
+        ensure result.isPossible()
+        grade = wire.part(fields, wire.severity)
         if grade == "FATAL" or grade == "PANIC":
             return driver.Lost(
-                errors.Closed, Some(driver.Said(wire.part(fields, 'C'), wire.part(fields, 'M')))
+                errors.Closed,
+                Some(
+                    driver.Notice(wire.part(fields, wire.code), wire.part(fields, wire.explanation))
+                )
             )
         return refusal(fields)
 
-    # Answers the server until it lets this side in or says why not.
-    fn signIn(mut self, password: Bytes, safe: bool) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
+    fn signIn(mut self, password: bytes, safe: bool) -> Result[Void, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
         mut talk = Silent
         while true:
-            invariant self.did == old(self).did and 0 <= self.at <= len(self.came)
-            invariant 0 <= self.size <= wire.mostSize + 1
+            invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+            invariant 0 <= self.lastSize <= wire.mostSize + 1
+            invariant effects.connects() == 0
             reply = try self.hear()
             match reply:
                 case wire.Welcome:
-                    if talk is Greeted or talk is Shown:
+                    if talk is NonceSent or talk is ProofSent:
                         return Err(
                             driver.Rejected(
-                                noEntry, "the server has not shown that it knows the password"
+                                notAuthorized, "the server has not shown that it knows the password"
                             )
                         )
                     talk = Settled
                 case wire.Ready(state):
                     if talk is not Settled:
-                        return Err(driver.Lost(errors.Garbled, None))
+                        return Err(driver.Lost(errors.Malformed, None))
                     self.stage = Idle
-                    self.state = state
+                    self.status = state
                     return Ok
                 case wire.Failed(fields):
                     return Err(refusal(fields))
                 case _:
                     talk = try self.shown(reply, talk, password, safe)
 
-    # Does one step of showing who this is, and gives what is to come after it.
     fn shown(
-        mut self, asked: wire.Reply, talk: Talk, password: Bytes, safe: bool
+        mut self, asked: wire.Reply, talk: Talk, password: bytes, safe: bool
     ) -> Result[Talk, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
         match asked:
             case wire.WantsPassword:
                 if not safe:
                     return Err(
                         driver.Rejected(
-                            noEntry,
+                            notAuthorized,
                             "the server wants the password itself, which goes over TLS only"
                         )
                     )
-                try self.whisper(f"{password}\0")
+                try self.sendSecret(f"{password}\0")
                 return Ok(Silent)
             case wire.WantsScram(ways):
                 if not scram.way in ways:
                     return Err(
                         driver.Rejected(
-                            noEntry, "the server knows no way to sign in that this driver knows"
+                            notAuthorized,
+                            "the server knows no way to sign in that this driver knows"
                         )
                     )
                 if password == "":
                     return Err(
                         driver.Rejected(
-                            noEntry, "the server wants a password, and the address has none"
+                            notAuthorized, "the server wants a password, and the address has none"
                         )
                     )
-                mine = base64.encode(rand.read(18), base64.Standard, true)
-                hello = scram.hello(mine)
-                mut first: Bytes = f"{scram.way}\0"
-                first.append(binary.asBig64(len(hello), 4))
+                nonce = base64.encode(random.generateBytes(18), base64.Standard, true)
+                hello = scram.hello(nonce)
+                mut first: bytes = f"{scram.way}\0"
+                first.append(binary.toBig64(len(hello), 4))
                 first.append(hello)
-                try self.whisper(first)
-                return Ok(Greeted(mine))
+                try self.sendSecret(first)
+                return Ok(NonceSent(nonce))
             case wire.Challenge(said):
                 match talk:
-                    case Greeted(mine):
-                        match scram.answer(password, mine, said):
+                    case NonceSent(nonce):
+                        match scram.answer(password, nonce, said):
                             case Some(answer):
-                                try self.whisper(answer.end)
-                                return Ok(Shown(answer.signature.clone()))
+                                try self.sendSecret(answer.clientFinal)
+                                return Ok(ProofSent(answer.serverFinal.clone()))
                             case None:
                                 return Err(
                                     driver.Rejected(
-                                        noEntry,
+                                        notAuthorized,
                                         "the server asks for a proof in a way that makes no sense"
                                     )
                                 )
                     case _:
-                        return Err(driver.Lost(errors.Garbled, None))
+                        return Err(driver.Lost(errors.Malformed, None))
             case wire.Verdict(said):
                 match talk:
-                    case Shown(signature):
-                        if not hmac.same(said, signature):
+                    case ProofSent(signature):
+                        if not hmac.isSame(said, signature):
                             return Err(
-                                driver.Rejected(noEntry, "the server does not know the password")
+                                driver.Rejected(
+                                    notAuthorized, "the server does not know the password"
+                                )
                             )
                         return Ok(Silent)
                     case _:
-                        return Err(driver.Lost(errors.Garbled, None))
+                        return Err(driver.Lost(errors.Malformed, None))
             case wire.WantsOther(way):
                 return Err(
                     driver.Rejected(
-                        noEntry,
+                        notAuthorized,
                         f"the server wants a sign-in with {otherWay(way)}, which this driver does not know"
                     )
                 )
             case _:
-                return Err(driver.Lost(errors.Garbled, None))
+                return Err(driver.Lost(errors.Malformed, None))
 
-    # Sends something that shows who this is.
-    fn whisper(mut self, data: Bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
+    fn sendSecret(mut self, data: bytes) -> Result[Void, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
         match wire.secret(data):
             case Some(message):
                 return self.put(message)
             case None:
-                return Err(driver.Rejected(noEntry, "the password is too long"))
+                return Err(driver.Rejected(notAuthorized, "the password is too long"))
 
-    # The next message that somebody waits for.
     fn hear(mut self) -> Result[wire.Reply, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
+        ensure asksNothing(effects)
         while true:
-            invariant self.did == old(self).did and 0 <= self.at <= len(self.came)
-            invariant 0 <= self.size <= wire.mostSize + 1
-            invariant asksNothing(acts)
-            match wire.found(self.came[self.at:]):
+            invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+            invariant 0 <= self.lastSize <= wire.mostSize + 1
+            invariant asksNothing(effects) and effects.connects() == 0
+            match wire.found(self.received[self.used:]):
                 case wire.Bad:
-                    return Err(driver.Lost(errors.Garbled, None))
+                    return Err(driver.Lost(errors.Malformed, None))
                 case wire.Message(kind, end):
-                    reply = wire.reply(kind, self.came[self.at + 5:self.at + end])
-                    self.at += end
-                    self.size = end
-                    match take reply:
+                    reply = wire.reply(kind, self.received[self.used + 5:self.used + end])
+                    self.used += end
+                    self.lastSize = end
+                    match move reply:
                         case None:
-                            return Err(driver.Lost(errors.Garbled, None))
+                            return Err(driver.Lost(errors.Malformed, None))
                         case Some(wire.Aside):
                             pass
                         case Some(said):
                             return Ok(said)
                 case wire.More:
                     proof:
-                        before = acts
+                        before = effects
                     more = self.more()
                     proof:
-                        nothingTwice(before, acts[len(before):])
+                        nothingTwice(before, effects[len(before):])
                     try more
 
-    # Reads more, after it has given up what was used.
     fn more(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
+        ensure asksNothing(effects)
         self.tidy()
-        came = self.line.read(mut self.came, piece)
+        came = self.line.read(mut self.received, readSize)
         match came:
             case Ok(0):
-                return Err(driver.Lost(errors.Cut, None))
+                return Err(driver.Lost(errors.Truncated, None))
             case Ok(_):
                 return Ok
             case Err(why):
                 return Err(driver.Lost(why, None))
 
-    # Gives up what was used of what came.
     fn tidy(mut self):
-        ensure self.did == old(self).did and acts == []
-        if self.at > 0:
-            self.came = self.came[self.at:].clone()
-            self.at = 0
+        ensure self.did == old(self).did and effects == []
+        if self.used > 0:
+            self.received = self.received[self.used:].clone()
+            self.used = 0
 
-    fn put(mut self, data: Bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure outside.sent(acts) == [data]
+    fn put(mut self, data: bytes) -> Result[Void, driver.Problem]:
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure effects.connects() == 0
+        ensure effects.sent() == [data]
         match self.line.write(data):
             case Ok:
                 return Ok
@@ -550,37 +544,33 @@ pub impl Conn:
                 return Err(driver.Lost(why, None))
 
     fn refuse(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or driver.possible(result.why))
-        ensure asksNothing(acts)
+        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure asksNothing(effects)
         proof:
             assert commandsIn([wire.refuseCopy()]) == []
         return self.put(wire.refuseCopy())
 
-    # After a failure that is no refusal, nobody knows where in the talk both sides are.
-    fn note[T](mut self, r: Result[T, driver.Problem]):
+    fn note[T](mut self, outcome: Result[T, driver.Problem]):
         ensure self.did == old(self).did
-        match r:
+        match outcome:
             case Err(driver.Lost(_, _)):
                 self.stage = Gone
             case Err(driver.Rejected(code, text)):
-                self.refused = Some(driver.Said(code.clone(), text.clone()))
+                self.refused = Some(driver.Notice(code.clone(), text.clone()))
             case _:
                 pass
 
-lemma nothingTwice(a: List[outside.Act], b: List[outside.Act]):
+lemma nothingTwice(a: List[effects.Effect], b: List[effects.Effect]):
     require asksNothing(a) and asksNothing(b)
     ensure asksNothing(a + b)
     apart(a, b)
 
-# Proofs of what was sent
+lemma apart(a: List[effects.Effect], b: List[effects.Effect]):
+    ensure commandsIn((a + b).sent()) == commandsIn(a.sent()) + commandsIn(b.sent())
+    effects.joinedSent(a, b)
+    sentApart(a.sent(), b.sent())
 
-lemma apart(a: List[outside.Act], b: List[outside.Act]):
-    ensure commandsIn(outside.sent(a + b))
-        == commandsIn(outside.sent(a)) + commandsIn(outside.sent(b))
-    outside.joinedSent(a, b)
-    sentApart(outside.sent(a), outside.sent(b))
-
-lemma sentApart(a: List[Bytes], b: List[Bytes]):
+lemma sentApart(a: List[bytes], b: List[bytes]):
     ensure commandsIn(a + b) == commandsIn(a) + commandsIn(b)
     decreases len(b)
     if len(b) == 0:
@@ -591,23 +581,33 @@ lemma sentApart(a: List[Bytes], b: List[Bytes]):
     sentApart(a, front)
     assert a + b == (a + front) + [last]
     assert b == front + [last]
-    assert (a + b)[:len(a + b) - 1] == a + front
+    joined = a + b
+    assert joined[:len(joined) - 1] == a + front and joined[len(joined) - 1] == last
+    commandsLast(joined)
+    commandsLast(b)
+
+lemma commandsLast(sent: List[bytes]):
+    require len(sent) > 0
+    ensure commandsIn(sent)
+        == commandsIn(sent[:len(sent) - 1])
+            + ([] if sent[len(sent) - 1] == wire.refuseCopy() else [sent[len(sent) - 1]])
+    pass
 
 lemma onceThenNothing(
-    a: List[outside.Act], b: List[outside.Act], command: Bytes, args: List[driver.Value]
+    a: List[effects.Effect], b: List[effects.Effect], command: bytes, args: List[driver.Value]
 ):
     require asksOnce(a, command, args, true) and asksNothing(b)
     ensure asksOnce(a + b, command, args, true)
     apart(a, b)
 
 lemma nothingThenOnce(
-    a: List[outside.Act],
-    b: List[outside.Act],
-    asked: Bytes,
-    command: Bytes,
+    a: List[effects.Effect],
+    b: List[effects.Effect],
+    asked: bytes,
+    command: bytes,
     args: List[driver.Value]
 ):
-    require asksNothing(a) and outside.sent(b) == [asked] and isRequest(asked, command, args)
+    require asksNothing(a) and b.sent() == [asked] and isRequest(asked, command, args)
     ensure asksOnce(a + b, command, args, true)
     apart(a, b)
     wire.requestIsNoRefusal(command, values.allSent(args))
@@ -615,16 +615,14 @@ lemma nothingThenOnce(
 
 fn refusal(fields: List[wire.Field]) -> driver.Problem:
     ensure result is Rejected
-    return driver.Rejected(wire.part(fields, 'C'), wire.part(fields, 'M'))
+    return driver.Rejected(wire.part(fields, wire.code), wire.part(fields, wire.explanation))
 
-# Idle: the server waits for a command. Busy: there is more of its answer. Gone: the
-# connection is of no more use.
-type Stage = Idle | Busy | Gone
+type Stage = Idle | Answering | Gone
 
-impl beginning(level: driver.Level, readOnly: bool) -> Bytes:
-    kind: view Bytes = " READ ONLY" if readOnly else " READ WRITE"
+impl beginning(level: driver.Level, readOnly: bool) -> string:
+    kind: view string = " READ ONLY" if readOnly else " READ WRITE"
     match level:
-        case driver.Usual:
+        case driver.Default:
             return f"BEGIN{kind}"
         case driver.ReadCommitted:
             return f"BEGIN ISOLATION LEVEL READ COMMITTED{kind}"
@@ -633,8 +631,8 @@ impl beginning(level: driver.Level, readOnly: bool) -> Bytes:
         case driver.Serializable:
             return f"BEGIN ISOLATION LEVEL SERIALIZABLE{kind}"
 
-impl changedBy(tag: Bytes) -> int:
-    words = strings.fields(tag)
+impl changedBy(tag: bytes) -> int:
+    words = tag.words()
     if len(words) < 2:
         return 0
     if words[0] != "INSERT"
@@ -643,4 +641,7 @@ impl changedBy(tag: Bytes) -> int:
             and words[0] != "MERGE":
         return 0
     last = len(words) - 1
-    return strconv.number(words[last]) if strconv.isNumber(words[last]) else 0
+    return int.fromDigits(words[last]) if int.areDigits(words[last]) else 0
+
+proof onlyChangesAreCounted():
+    pass

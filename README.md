@@ -1,6 +1,6 @@
 # postgres
 
-A driver for [PostgreSQL](https://www.postgresql.org) in [Saru](https://github.com/saru-lang/saru), for programs that use a database through `std.database.sql`. It speaks the protocol of the server itself, without libpq or any other C.
+A driver for [PostgreSQL](https://www.postgresql.org) in [Saru](https://github.com/saru-lang/saru), for programs that use a database through `std::sql`. It speaks the protocol of the server itself, without libpq or any other C.
 
 The prover shows these for every input:
 
@@ -12,10 +12,10 @@ The proofs do not cover PostgreSQL. What the server makes of a message is [teste
 
 ## Install
 
-It needs Saru 0.3.0 or later.
+It needs Saru 0.4.0 or later.
 
 ```sh
-saru add shop github.com/saru-lang/postgres
+saru add -C shop github.com/saru-lang/postgres
 ```
 
 ## Use
@@ -24,34 +24,33 @@ saru add shop github.com/saru-lang/postgres
 
 ```python
 use postgres
-use std.database.sql
-use std.database.sql.driver
-use std.os
+use std::os
+use std::sql
+use std::sql::driver
 
-fn main(args: List[Bytes]) -> int:
+fn main(args: List[bytes]) -> int:
     if len(args) != 1:
         return 2
-    db = sql.Pool[postgres.Conn].new(args[0], sql.usual())
-    match db.rows(
-        "select datname from pg_database where datname <> $1", [driver.Text("it's")], 100
-    ):
+    db = sql.Pool[postgres.Conn].new(args[0])
+    command = "select datname from pg_database where datname <> $1"
+    match db.rows(command, 100, [driver.Text("it's")]):
         case Ok(rows):
             for row in rows:
                 for value in row:
                     match value:
                         case driver.Text(name):
-                            _ = os.output().write(f"{name}\n")
+                            _ = os.stdout().write(f"{name}\n")
                         case _:
                             pass
             return 0
         case Err(driver.Rejected(code, text)):
-            _ = os.output().write(f"{code}: {text}\n")
+            _ = os.stdout().write(f"{code}: {text}\n")
         case Err(driver.Lost(_, Some(said))):
-            _ = os.output().write(f"the server has ended the connection: {said.text}\n")
+            _ = os.stdout().write(f"the server has ended the connection: {said.text}\n")
         case Err(driver.Lost(_, None)):
-            _ = os.output().write("the connection is lost\n")
-        case Err(driver.Busy):
-            _ = os.output().write("no connection is free\n")
+            _ = os.stdout().write("the connection is lost\n")
+        case Err(driver.PoolExhausted):
+            _ = os.stdout().write("no connection is free\n")
     return 1
 ```
 
@@ -87,7 +86,7 @@ The server keeps microseconds, and a `Time` that goes there loses what it has be
 
 ## Limits
 
-- `COPY`, `LISTEN` and cancelling a command are not supported. When an answer takes longer than `answer` of `sql.Limits`, the connection is given up, and the server may go on with the command.
+- `COPY`, `LISTEN` and cancelling a command are not supported. When an answer takes longer than `answerTimeout` of `sql.Limits`, the connection is given up, and the server may go on with the command.
 - It does not sign in with MD5, GSSAPI, SSPI or client certificates, does not bind SCRAM to the TLS connection, and sends a password as it is, without SASLprep.
 - It connects over TCP, not through Unix sockets.
 - Each command is parsed by the server anew.

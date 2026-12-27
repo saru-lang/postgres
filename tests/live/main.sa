@@ -1,35 +1,26 @@
 use postgres
-use std.database.sql
-use std.database.sql.driver
-use std.encoding.hex
-use std.errors
-use std.net
-use std.os
-use std.strconv
-use std.strings
-use std.time
-
-# Using a server
+use std::encoding::hex
+use std::errors
+use std::fs
+use std::net
+use std::os
+use std::sql
+use std::sql::driver
+use std::time
 
 const user = "ann:secret"
 const broken = "Rejected 23503 insert or update on table \"child\" violates foreign key constraint \"child_n_fkey\""
 
-# Programs that use the driver with a server that runs. The arguments are HOST:PORT of
-# the server, which tests/prepare.sh has prepared, the file with the certificate that it
-# trusts, and a file for the report.
+type Server(place: bytes, roots: bytes)
 
-type Server(place: Bytes, roots: Bytes)
-
-# The outcome
-
-type Report(cases: Bytes, count: int, failures: int)
+type Report(cases: bytes, count: int, failures: int)
 
 impl Report:
-    cases: Bytes
+    cases: bytes
     count: int
     failures: int
 
-    fn add(mut self, name: Bytes, outcome: Result[Void, Bytes]):
+    fn add(mut self, name: bytes, outcome: Result[Void, bytes]):
         ensure true
         if self.count < 1000 and self.failures < 1000:
             self.count += 1
@@ -37,102 +28,68 @@ impl Report:
                 self.failures += 1
         match outcome:
             case Ok:
-                _ = os.output().write(f"ok      {name}\n")
+                _ = os.stdout().write(f"ok      {name}\n")
                 self.cases.append(f"<testcase classname=\"live\" name=\"{name}\"/>\n")
             case Err(why):
-                _ = os.output().write(f"FAILED  {name}: {why}\n")
+                _ = os.stdout().write(f"FAILED  {name}: {why}\n")
                 self.cases.append(
                     f"<testcase classname=\"live\" name=\"{name}\"><failure/></testcase>\n"
                 )
 
-    fn asXml(self) -> Bytes:
+    fn asXml(self) -> bytes:
         ensure true
         return f"<testsuite name=\"live\" tests=\"{self.count}\" failures=\"{self.failures}\">\n{self.cases}</testsuite>\n"
 
-fn main(args: List[Bytes]) -> int:
+fn main(args: List[bytes]) -> int:
     if len(args) != 3:
         return 2
-    s = Server(args[0].clone(), args[1].clone())
-    mut r = Report([], 0, 0)
-    # [spec: connecting/scram]
-    r.add("a password is proved and not said", signsIn(s))
-    # Ahead of the cases that leave the server without a word, which it counts.
-    # [spec: pool/goodbye]
-    r.add("a pool that is given up ends its connections", goodbye(s))
-    # [spec: connecting/wrong-password]
-    r.add("a wrong password is refused", wrongPassword(s))
-    # [spec: connecting/tls]
-    r.add("a connection with TLS is encrypted", encrypted(s))
-    # [spec: connecting/untrusted]
-    r.add("a server that nobody vouches for is not trusted", untrusted(s))
-    # [spec: connecting/no-tls]
-    r.add("a server without TLS is left", withoutTls())
-    # [spec: connecting/no-plain-password]
-    r.add("a password is never said where others can read it", plainPassword(s))
-    # [spec: connecting/other-ways]
-    r.add("a way to sign in that the driver does not know is named", otherWays(s))
-    # [spec: connecting/server-proves]
-    r.add("a server that does not prove that it knows the password is left", impostor())
-    # [spec: connecting/bad-address]
-    r.add("an address that makes no sense is refused", badAddresses())
-    # [spec: values/both-ways]
-    r.add("each kind of value goes and comes back", bothWays(s))
-    # [spec: values/no-value]
-    r.add("a value that is not there is told from an empty one", noValue(s))
-    # [spec: values/found-again]
-    r.add("a time that was read finds its row again", foundAgain(s))
-    # [spec: values/other-types]
-    r.add("a type without a value of its own comes as text", otherTypes(s))
-    # [spec: commands/never-a-command]
-    r.add("an argument is never taken for a command", neverACommand(s))
-    # [spec: commands/rows-changed]
-    r.add("a command tells how many rows it changed", rowsChanged(s))
-    # [spec: commands/rejected]
-    r.add("a refused command leaves the connection good", rejected(s))
-    # [spec: commands/copy]
-    r.add("a command that copies is refused", copies(s))
-    # [spec: commands/unread]
-    r.add("a result need not be read to its end", unread(s))
-    # [spec: commands/late-refusal]
-    r.add("a command that is refused at its end has not succeeded", refusedLate(s))
-    # [spec: commands/lost]
-    r.add("a lost connection is told from a refusal", lost(s))
-    # [spec: commands/time]
-    r.add("an answer that takes too long is given up", tooLong(s))
-    # [spec: transactions/levels]
-    r.add("a transaction has the level that was asked for", levels(s))
-    # [spec: transactions/kept]
-    r.add("what is committed stays and the rest is undone", kept(s))
-    # [spec: transactions/failed]
-    r.add("a transaction that failed cannot be committed", failed(s))
-    # [spec: transactions/refused]
-    r.add("a refused commit leaves the connection good", commitRefused(s))
-    # [spec: pool/shared]
-    r.add("many coroutines share a few connections", shared(s))
-    # [spec: pool/ended]
-    r.add("a connection that the server has ended is not given out", replaced(s))
-    # [spec: pool/busy]
-    r.add("nobody waits for a free connection longer than the pool says", busy(s))
-    done = os.write(args[2], r.asXml())
-    return 0 if r.failures == 0 and done is Ok else 1
+    server = Server(args[0].clone(), args[1].clone())
+    mut report = Report([], 0, 0)
+    testPool(mut report, server)
+    testConnecting(mut report, server)
+    testValues(mut report, server)
+    testCommands(mut report, server)
+    testTransactions(mut report, server)
+    done = fs.write(args[2], report.asXml())
+    return 0 if report.failures == 0 and done is Ok else 1
 
-# Connecting
-
-fn signsIn(s: Server) -> Result[Void, Bytes]:
-    try same(first(pool(s), "select current_user, current_database()", []), "Text ann, Text shop")
-    named = poolAt(
-        address(s, user, "sslmode=disable&application_name=a%20shop"), 1, 10 * time.second
+fn testPool(mut report: Report, server: Server):
+    ensure true
+    report.add("[spec: pool/goodbye] a pool that is given up ends its connections", goodbye(server))
+    report.add("[spec: pool/shared] many coroutines share a few connections", shared(server))
+    report.add(
+        "[spec: pool/ended] a connection that the server has ended is not given out",
+        replaced(server)
     )
-    return same(first(named, "show application_name", []), "Text a shop")
+    report.add(
+        "[spec: pool/busy] nobody waits for a free connection longer than the pool says",
+        busy(server)
+    )
 
-fn same(got: Bytes, want: Bytes) -> Result[Void, Bytes]:
-    if got == want:
-        return Ok
-    return Err(f"got {got}, not {want}")
+fn goodbye(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    left = "select sessions_abandoned from pg_stat_database where datname = 'shop'"
+    before = first(db, left, [])
+    who = first(
+        poolAt(address(server, user, "sslmode=disable"), 1, 10 * time.second),
+        "select pg_backend_pid()::text",
+        []
+    )
+    pid = driver.Text(who.trimPrefix("Text ").clone())
+    for _ in range(50):
+        there = first(
+            db, "select count(*) from pg_stat_activity where pid = $1::int", [pid.clone()]
+        )
+        if there == "Integer 0":
+            return same(first(db, left, []), before)
+        _ = time.sleep(100 * time.millisecond)
+    return Err("the server still has the connection")
 
-# The first row as a text, or what went wrong.
-fn first(p: sql.Pool[postgres.Conn], command: Bytes, args: List[driver.Value]) -> Bytes:
-    match p.first(command, args):
+fn pool(server: Server) -> sql.Pool[postgres.Conn]:
+    return poolAt(address(server, user, "sslmode=disable"), 2, 10 * time.second)
+
+fn first(db: sql.Pool[postgres.Conn], command: string, args: List[driver.Value]) -> bytes:
+    match db.firstRow(command, args):
         case Ok(Some(row)):
             return rowText(row)
         case Ok(None):
@@ -140,170 +97,275 @@ fn first(p: sql.Pool[postgres.Conn], command: Bytes, args: List[driver.Value]) -
         case Err(why):
             return problemText(why)
 
-fn rowText(row: List[driver.Value]) -> Bytes:
-    mut out: Bytes = []
-    for i, v in row:
+fn rowText(row: List[driver.Value]) -> bytes:
+    mut out: bytes = []
+    for i, value in row:
         if i > 0:
             out.append(", ")
-        out.append(valueText(v))
+        out.append(valueText(value))
     return out
 
-fn valueText(v: driver.Value) -> Bytes:
-    match v:
+fn valueText(value: driver.Value) -> bytes:
+    match value:
         case driver.Null:
             return "Null"
-        case driver.Bool(b):
-            return f"Bool {strconv.formatBool(b)}"
-        case driver.Integer(n):
-            return f"Integer {n}"
-        case driver.Real(x):
-            return f"Real {strconv.formatFloat(x)}"
-        case driver.Text(s):
-            return f"Text {s}"
-        case driver.Blob(b):
-            return f"Blob {hex.encode(b)}"
+        case driver.Bool(flag):
+            return f"Bool {flag.text()}"
+        case driver.Integer(number):
+            return f"Integer {number}"
+        case driver.Real(real):
+            return f"Real {real.text()}"
+        case driver.Text(text):
+            return f"Text {text}"
+        case driver.Blob(data):
+            return f"Blob {hex.encode(data)}"
         case driver.Time(at):
-            return f"Time {time.formatTime(at)}"
+            return f"Time {at.text()}"
 
-fn problemText(p: driver.Problem) -> Bytes:
-    match p:
-        case driver.Busy:
+fn problemText(problem: driver.Problem) -> bytes:
+    match problem:
+        case driver.PoolExhausted:
             return "Busy"
         case driver.Rejected(code, text):
             return f"Rejected {code} {text}"
         case driver.Lost(why, None):
-            return f"Lost: {errors.text(why)}"
+            return f"Lost: {why.text()}"
         case driver.Lost(why, Some(said)):
-            return f"Lost: {errors.text(why)}, {said.code} {said.text}"
+            return f"Lost: {why.text()}, {said.code} {said.text}"
 
-fn pool(s: Server) -> sql.Pool[postgres.Conn]:
-    return poolAt(address(s, user, "sslmode=disable"), 2, 10 * time.second)
-
-fn poolAt(at: Bytes, most: int, answer: time.Duration) -> sql.Pool[postgres.Conn]:
+fn poolAt(at: bytes, most: int, answer: time.Duration) -> sql.Pool[postgres.Conn]:
     require 0 < most
     return sql.Pool.new(at, sql.Limits(most, 10 * time.second, answer, time.minute, time.minute))
 
-fn address(s: Server, who: Bytes, rest: Bytes) -> Bytes:
-    return f"postgres://{who}@{s.place}/shop?{rest}"
+fn address(server: Server, who: bytes, rest: bytes) -> bytes:
+    return f"postgres://{who}@{server.place}/shop?{rest}"
 
-fn goodbye(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    left = "select sessions_abandoned from pg_stat_database where datname = 'shop'"
-    before = first(p, left, [])
-    who = first(
-        poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second),
-        "select pg_backend_pid()::text",
-        []
+fn same(got: bytes, want: bytes) -> Result[Void, bytes]:
+    if got == want:
+        return Ok
+    return Err(f"got {got}, not {want}")
+
+fn shared(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, user, "sslmode=disable"), 4, 10 * time.second)
+    try table(db, "many", "n int, by int")
+    mut running: List[Coroutine[bytes]] = []
+    for i in range(200):
+        running.push(spawn adds(db, i))
+    while len(running) > 0:
+        decreases len(running)
+        got = running.pop().wait()
+        try same(got, "1 rows")
+    got = first(db, "select count(distinct n), count(distinct by) between 2 and 4 from many", [])
+    return same(got, "Integer 200, Bool true")
+
+fn table(db: sql.Pool[postgres.Conn], name: string, columns: string) -> Result[Void, bytes]:
+    try same(ran(db, f"drop table if exists {name}", []), "0 rows")
+    return same(ran(db, f"create table {name} ({columns})", []), "0 rows")
+
+fn ran(db: sql.Pool[postgres.Conn], command: string, args: List[driver.Value]) -> bytes:
+    match db.exec(command, args):
+        case Ok(done):
+            return f"{done.rows} rows"
+        case Err(why):
+            return problemText(why)
+
+fn adds(db: sql.Pool[postgres.Conn], n: int) -> bytes:
+    return ran(
+        db,
+        "insert into many select $1::int, pg_backend_pid() from pg_sleep(0.01)",
+        [driver.Integer(n)]
     )
-    pid = driver.Text(strings.trimPrefix(who, "Text ").clone())
-    for _ in range(50):
-        there = first(p, "select count(*) from pg_stat_activity where pid = $1::int", [pid.clone()])
-        if there == "Integer 0":
-            return same(first(p, left, []), before)
-        _ = time.sleep(100 * time.millisecond)
-    return Err("the server still has the connection")
 
-fn wrongPassword(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "ann:Secret", "sslmode=disable"), 1, 10 * time.second)
+fn replaced(server: Server) -> Result[Void, bytes]:
+    modes: List[bytes] = ["sslmode=disable", f"sslmode=verify-full&sslrootcert={server.roots}"]
+    for mode in modes:
+        db = poolAt(address(server, user, mode), 1, 10 * time.second)
+        who = first(db, "select pg_backend_pid()::text", [])
+        try ended(pool(server), who)
+        after = first(db, "select pg_backend_pid()::text", [])
+        if after == who or not after.startsWith("Text "):
+            return Err(f"after {who} came {after}")
+    return Ok
+
+fn ended(db: sql.Pool[postgres.Conn], who: bytes) -> Result[Void, bytes]:
+    pid = driver.Text(who.trimPrefix("Text ").clone())
+    return same(first(db, "select pg_terminate_backend($1::int, 5000)", [pid]), "Bool true")
+
+fn busy(server: Server) -> Result[Void, bytes]:
+    at = address(server, user, "sslmode=disable")
+    db = sql.Pool[postgres.Conn].new(
+        at, sql.Limits(1, 200 * time.millisecond, 10 * time.second, time.minute, time.minute)
+    )
+    mut session = try opened(db)
+    begun = time.monotonic()
+    try same(first(db, "select 1", []), "Busy")
+    took = time.monotonic() - begun
+    if took < 150 * time.millisecond or took > 5 * time.second:
+        return Err(f"it took {took.text()}")
+    slow = rowOf(mut session, "select 1 from pg_sleep(0.5)")
+    return same(slow, "Integer 1")
+
+fn opened(db: sql.Pool[postgres.Conn]) -> Result[sql.Session[postgres.Conn], bytes]:
+    ensure result is Err or not result.value.open
+    match move db.session():
+        case Ok(session):
+            return Ok(session)
+        case Err(why):
+            return Err(problemText(why))
+
+fn rowOf(mut session: sql.Session[postgres.Conn], command: string) -> bytes:
+    ensure session.open == old(session).open
+    match session.query(command, []):
+        case Ok(_):
+            pass
+        case Err(why):
+            return problemText(why)
+    mut row: List[driver.Value] = []
+    match session.next(mut row):
+        case Ok(there):
+            return rowText(row) if there else "no row"
+        case Err(why):
+            return problemText(why)
+
+fn testConnecting(mut report: Report, server: Server):
+    ensure true
+    report.add("[spec: connecting/scram] a password is proved and not said", signsIn(server))
+    report.add(
+        "[spec: connecting/wrong-password] a wrong password is refused", wrongPassword(server)
+    )
+    report.add("[spec: connecting/tls] a connection with TLS is encrypted", encrypted(server))
+    report.add(
+        "[spec: connecting/untrusted] a server that nobody vouches for is not trusted",
+        untrusted(server)
+    )
+    report.add("[spec: connecting/no-tls] a server without TLS is left", withoutTls())
+    report.add(
+        "[spec: connecting/no-plain-password] a password is never said where others can read it",
+        plainPassword(server)
+    )
+    report.add(
+        "[spec: connecting/other-ways] a way to sign in that the driver does not know is named",
+        otherWays(server)
+    )
+    report.add(
+        "[spec: connecting/server-proves] a server that does not prove that it knows the password is left",
+        impostor()
+    )
+    report.add(
+        "[spec: connecting/bad-address] an address that makes no sense is refused", badAddresses()
+    )
+
+fn signsIn(server: Server) -> Result[Void, bytes]:
     try same(
-        first(p, "select 1", []), "Rejected 28P01 password authentication failed for user \"ann\""
+        first(pool(server), "select current_user, current_database()", []), "Text ann, Text shop"
     )
-    q = poolAt(address(s, "ann", "sslmode=disable"), 1, 10 * time.second)
+    named = poolAt(
+        address(server, user, "sslmode=disable&application_name=a%20shop"), 1, 10 * time.second
+    )
+    return same(first(named, "show application_name", []), "Text a shop")
+
+fn wrongPassword(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, "ann:Secret", "sslmode=disable"), 1, 10 * time.second)
+    try same(
+        first(db, "select 1", []), "Rejected 28P01 password authentication failed for user \"ann\""
+    )
+    second = poolAt(address(server, "ann", "sslmode=disable"), 1, 10 * time.second)
     return same(
-        first(q, "select 1", []),
+        first(second, "select 1", []),
         "Rejected 28000 the server wants a password, and the address has none"
     )
 
-fn encrypted(s: Server) -> Result[Void, Bytes]:
+fn encrypted(server: Server) -> Result[Void, bytes]:
     for mode in ["require", "verify-full"]:
-        p = poolAt(address(s, user, f"sslmode={mode}&sslrootcert={s.roots}"), 1, 10 * time.second)
-        got = first(p, "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()", [])
+        db = poolAt(
+            address(server, user, f"sslmode={mode}&sslrootcert={server.roots}"), 1, 10 * time.second
+        )
+        got = first(db, "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()", [])
         try same(got, "Bool true, Text TLSv1.3")
     return Ok
 
-fn untrusted(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, ""), 1, 10 * time.second)
-    try same(first(p, "select 1", []), "Lost: the certificate is not good")
-    match strings.cutLast(s.place, ":"):
+fn untrusted(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, user, ""), 1, 10 * time.second)
+    try same(first(db, "select 1", []), "Lost: the certificate is not good")
+    match server.place.cutLast(":"):
         case Some(parts):
-            other = Server(f"127.0.0.1:{parts.after}", s.roots.clone())
-            q = poolAt(
-                address(other, user, f"sslmode=verify-full&sslrootcert={s.roots}"),
+            other = Server(f"127.0.0.1:{parts.after}", server.roots.clone())
+            elsewhere = poolAt(
+                address(other, user, f"sslmode=verify-full&sslrootcert={server.roots}"),
                 1,
                 10 * time.second
             )
-            return same(first(q, "select 1", []), "Lost: the certificate is not good")
+            return same(first(elsewhere, "select 1", []), "Lost: the certificate is not good")
         case None:
             return Err("the server has no port")
 
-fn withoutTls() -> Result[Void, Bytes]:
+fn withoutTls() -> Result[Void, bytes]:
     heard = try withPretended(
         ["N"], "", "Rejected 08001 the server has no TLS, which sslmode asks for"
     )
     return same(hex.encode(heard), "0000000804d2162f")
 
-# What the driver says of such a server, and what the server heard.
-fn withPretended(says: List[Bytes], rest: Bytes, want: Bytes) -> Result[Bytes, Bytes]:
-    match take net.listen("127.0.0.1:0"):
-        case Ok(l):
-            place = l.addr().text()
-            t = spawn pretend(l, says)
-            p = poolAt(f"postgres://ann:secret@{place}/shop?{rest}", 1, time.second)
-            got = first(p, "select 1", [])
-            heard = t.wait()
+fn withPretended(says: List[bytes], rest: bytes, want: bytes) -> Result[bytes, bytes]:
+    match move net.listen("127.0.0.1:0"):
+        case Ok(listener):
+            place = listener.address().text()
+            server = spawn pretend(listener, says)
+            db = poolAt(f"postgres://ann:secret@{place}/shop?{rest}", 1, time.second)
+            got = first(db, "select 1", [])
+            heard = server.wait()
             try same(got, want)
             return Ok(heard)
         case Err(why):
-            return Err(errors.text(why))
+            return Err(why.text())
 
-# A server that says these things, one for each time that something comes.
-fn pretend(l: net.Listener, says: List[Bytes]) -> Bytes:
-    mut heard: Bytes = []
-    match take l.accept():
-        case Ok(conn):
-            mut c = conn
-            c.setTimeout(5 * time.second)
+fn pretend(listener: net.Listener, says: List[bytes]) -> bytes:
+    mut heard: bytes = []
+    match move listener.accept():
+        case Ok(accepted):
+            mut line = accepted
+            line.setTimeout(5 * time.second)
             for say in says:
-                came = c.read(mut heard, 65536)
+                came = line.read(mut heard, 65536)
                 if came is Err:
                     return heard
-                sent = c.write(say)
+                sent = line.write(say)
                 if sent is Err:
                     return heard
-            _ = c.read(mut heard, 65536)
+            _ = line.read(mut heard, 65536)
         case Err(_):
             pass
     return heard
 
-fn plainPassword(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "plain:secret", "sslmode=disable"), 1, 10 * time.second)
+fn plainPassword(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, "plain:secret", "sslmode=disable"), 1, 10 * time.second)
     want = "Rejected 28000 the server wants the password itself, which goes over TLS only"
-    try same(first(p, "select 1", []), want)
-    q = poolAt(address(s, "plain:secret", f"sslrootcert={s.roots}"), 1, 10 * time.second)
-    return same(first(q, "select current_user", []), "Text plain")
+    try same(first(db, "select 1", []), want)
+    second = poolAt(
+        address(server, "plain:secret", f"sslrootcert={server.roots}"), 1, 10 * time.second
+    )
+    return same(first(second, "select current_user", []), "Text plain")
 
-fn otherWays(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, "old:secret", "sslmode=disable"), 1, 10 * time.second)
+fn otherWays(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, "old:secret", "sslmode=disable"), 1, 10 * time.second)
     want = "Rejected 28000 the server wants a sign-in with MD5, which this driver does not know"
-    return same(first(p, "select 1", []), want)
+    return same(first(db, "select 1", []), want)
 
-fn impostor() -> Result[Void, Bytes]:
-    welcome: Bytes = "R\0\0\0\x08\0\0\0\0"
-    scram: Bytes = "R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0"
+fn impostor() -> Result[Void, bytes]:
+    welcome: bytes = "R\0\0\0\x08\0\0\0\0"
+    scram: bytes = "R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0"
     want = "Rejected 28000 the server has not shown that it knows the password"
     _ = try withPretended([scram, welcome], "sslmode=disable", want)
-    # A length that no message has, and a message that does not go on.
     _ = try withPretended(["R\0\0\0\x01"], "sslmode=disable", "Lost: what came is broken")
     _ = try withPretended(["R\0\0\0\x08\0\0"], "sslmode=disable", "Lost: it took too long")
-    plain: Bytes = "R\0\0\0\x08\0\0\0\x03"
+    plain: bytes = "R\0\0\0\x08\0\0\0\x03"
     heard = try withPretended(
         [plain],
         "sslmode=disable",
         "Rejected 28000 the server wants the password itself, which goes over TLS only"
     )
-    return Err("the password was said") if strings.contains(heard, "secret") else Ok
+    return Err("the password was said") if heard.contains("secret") else Ok
 
-fn badAddresses() -> Result[Void, Bytes]:
+fn badAddresses() -> Result[Void, bytes]:
     try badAddress("mysql://ann@localhost/shop", "the address is none that begins with postgres://")
     try badAddress("postgres://localhost/shop", "the address names no user")
     try badAddress(
@@ -315,142 +377,163 @@ fn badAddresses() -> Result[Void, Bytes]:
         "the address has options, which this driver does not know"
     )
 
-fn badAddress(at: Bytes, why: Bytes) -> Result[Void, Bytes]:
+fn badAddress(at: bytes, why: bytes) -> Result[Void, bytes]:
     return same(first(poolAt(at, 1, time.second), "select 1", []), f"Rejected 08001 {why}")
 
-# Values
+fn testValues(mut report: Report, server: Server):
+    ensure true
+    report.add("[spec: values/both-ways] each kind of value goes and comes back", bothWays(server))
+    report.add(
+        "[spec: values/no-value] a value that is not there is told from an empty one",
+        noValue(server)
+    )
+    report.add(
+        "[spec: values/found-again] a time that was read finds its row again", foundAgain(server)
+    )
+    report.add(
+        "[spec: values/other-types] a type without a value of its own comes as text",
+        otherTypes(server)
+    )
 
-fn bothWays(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    for b in [true, false]:
-        try same(first(p, "select $1::bool", [driver.Bool(b)]), f"Bool {strconv.formatBool(b)}")
+fn bothWays(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    for flag in [true, false]:
+        try same(first(db, "select $1::bool", [driver.Bool(flag)]), f"Bool {flag.text()}")
     for n in [0, 1, -1, 9223372036854775807, -9223372036854775807]:
-        try same(first(p, "select $1::int8", [driver.Integer(n)]), f"Integer {n}")
+        try same(first(db, "select $1::int8", [driver.Integer(n)]), f"Integer {n}")
     try same(
-        first(p, "select $1::int4 + 1, $2::int2", [driver.Integer(41), driver.Integer(-7)]),
+        first(db, "select $1::int4 + 1, $2::int2", [driver.Integer(41), driver.Integer(-7)]),
         "Integer 42, Integer -7"
     )
-    for x in [0.0, 1.5, -0.1, 1.7976931348623157e308, 5e-324]:
-        try same(first(p, "select $1::float8", [driver.Real(x)]), f"Real {strconv.formatFloat(x)}")
+    for real in [0.0, 1.5, -0.1, 1.7976931348623157e308, 5e-324]:
+        try same(first(db, "select $1::float8", [driver.Real(real)]), f"Real {real.text()}")
     try same(
-        first(p, "select 'infinity'::float8, '-infinity'::float4, 'nan'::float8", []),
+        first(db, "select 'infinity'::float8, '-infinity'::float4, 'nan'::float8", []),
         "Real Inf, Real -Inf, Real NaN"
     )
-    texts: List[Bytes] = ["", "plain", "it's \"quoted\" \\ and \\' $1 ; --", "grün 猫\n\t"]
-    for t in texts:
-        try same(first(p, "select $1::text", [driver.Text(t.clone())]), f"Text {t}")
-    mut bytes: Bytes = []
+    texts: List[bytes] = ["", "plain", "it's \"quoted\" \\ and \\' $1 ; --", "grün 猫\n\t"]
+    for text in texts:
+        try same(first(db, "select $1::text", [driver.Text(text.clone())]), f"Text {text}")
+    mut every: bytes = []
     for i in range(256):
-        bytes.push(i)
+        every.push(i)
     try same(
-        first(p, "select $1::bytea", [driver.Blob(bytes.clone())]), f"Blob {hex.encode(bytes)}"
+        first(db, "select $1::bytea", [driver.Blob(every.clone())]), f"Blob {hex.encode(every)}"
     )
-    try same(first(p, "select $1, length($1)", [driver.Blob("")]), "Blob , Integer 0")
+    try same(first(db, "select $1, length($1)", [driver.Blob("")]), "Blob , Integer 0")
+    return timesBothWays(db)
+
+fn timesBothWays(db: sql.Pool[postgres.Conn]) -> Result[Void, bytes]:
     whole = time.epoch + 1798273800123456 * time.microsecond
     for at in [time.epoch, whole, time.epoch - time.microsecond, time.first, time.last]:
-        kept = time.floor(at, time.microsecond)
-        got = first(p, "select $1, $1::timestamp at time zone 'utc' = $1", [driver.Time(at)])
-        try same(got, f"Time {time.formatTime(kept)}, Bool true")
-        try same(
-            first(p, "select $1::timestamp", [driver.Time(at)]), f"Time {time.formatTime(kept)}"
-        )
+        kept = at.floor(time.microsecond)
+        got = first(db, "select $1, $1::timestamp at time zone 'utc' = $1", [driver.Time(at)])
+        try same(got, f"Time {kept.text()}, Bool true")
+        try same(first(db, "select $1::timestamp", [driver.Time(at)]), f"Time {kept.text()}")
     try same(
-        first(p, "select timestamptz '2026-12-26 10:30:00.123456+02'", []),
+        first(db, "select timestamptz '2026-12-26 10:30:00.123456+02'", []),
         "Time 2026-12-26T08:30:00.123456Z"
     )
-    # A moment finds its row, whether it is the one that was written or what came back.
     fine = whole + 789 * time.nanosecond
     found = "select count(*) from (values ($1::timestamptz)) v(at) where at = $2"
-    try same(first(p, found, [driver.Time(fine), driver.Time(fine)]), "Integer 1")
-    return same(first(p, found, [driver.Time(fine), driver.Time(whole)]), "Integer 1")
+    try same(first(db, found, [driver.Time(fine), driver.Time(fine)]), "Integer 1")
+    return same(first(db, found, [driver.Time(fine), driver.Time(whole)]), "Integer 1")
 
-fn noValue(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
+fn noValue(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
     got = first(
-        p, "select $1::text, $2::text, $3::bytea", [driver.Null, driver.Text(""), driver.Blob("")]
+        db, "select $1::text, $2::text, $3::bytea", [driver.Null, driver.Text(""), driver.Blob("")]
     )
     try same(got, "Null, Text , Blob ")
-    return same(first(p, "select 1 where false", []), "no row")
+    return same(first(db, "select 1 where false", []), "no row")
 
-fn foundAgain(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "seen", "at timestamptz, plain timestamp")
+fn foundAgain(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "seen", "at timestamptz, plain timestamp")
     try same(
         ran(
-            p,
+            db,
             "insert into seen values ('2026-12-26 10:30:00.123456+02', '2026-12-26 08:30:00.123456')",
             []
         ),
         "1 rows"
     )
-    match p.first("select at, plain from seen", []):
+    match db.firstRow("select at, plain from seen", []):
         case Ok(Some(row)):
             if len(row) != 2:
                 return Err("the row has not two values")
             for column, value in row:
                 name = "at" if column == 0 else "plain"
                 command = f"select count(*) from seen where {name} = $1"
-                try same(first(p, command, [value.clone()]), "Integer 1")
+                try same(first(db, command, [value.clone()]), "Integer 1")
             return Ok
         case Ok(None):
             return Err("no row")
         case Err(why):
             return Err(problemText(why))
 
-# Commands
-
-# Makes a table that only this case uses.
-fn table(p: sql.Pool[postgres.Conn], name: Bytes, columns: Bytes) -> Result[Void, Bytes]:
-    try same(ran(p, f"drop table if exists {name}", []), "0 rows")
-    return same(ran(p, f"create table {name} ({columns})", []), "0 rows")
-
-fn ran(p: sql.Pool[postgres.Conn], command: Bytes, args: List[driver.Value]) -> Bytes:
-    match p.exec(command, args):
-        case Ok(done):
-            return f"{done.rows} rows"
-        case Err(why):
-            return problemText(why)
-
-fn otherTypes(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    digits: Bytes = "-12345678901234567890.123456789012345678900"
-    try same(first(p, "select $1::numeric", [driver.Text(digits.clone())]), f"Text {digits}")
-    try same(first(p, "select $1::numeric", [driver.Real(0.1)]), "Text 0.1")
+fn otherTypes(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    digits: bytes = "-12345678901234567890.123456789012345678900"
+    try same(first(db, "select $1::numeric", [driver.Text(digits.clone())]), f"Text {digits}")
+    try same(first(db, "select $1::numeric", [driver.Real(0.1)]), "Text 0.1")
     try same(
-        first(p, "select date '2026-12-26', '{1,2}'::int[], '{\"a\": 1}'::jsonb", []),
+        first(db, "select date '2026-12-26', '{1,2}'::int[], '{\"a\": 1}'::jsonb", []),
         "Text 2026-12-26, Text {1,2}, Text {\"a\": 1}"
     )
     return same(
-        first(p, "select 'infinity'::timestamptz, '0044-03-15 bc'::timestamp", []),
+        first(db, "select 'infinity'::timestamptz, '0044-03-15 bc'::timestamp", []),
         "Text infinity, Text 0044-03-15 00:00:00 BC"
     )
 
-fn neverACommand(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "victims", "name text")
-    evil: Bytes = "x'); drop table victims; --"
-    try same(ran(p, "insert into victims values ($1)", [driver.Text(evil.clone())]), "1 rows")
-    try same(first(p, "select name from victims", []), f"Text {evil}")
+fn testCommands(mut report: Report, server: Server):
+    ensure true
+    report.add(
+        "[spec: commands/never-a-command] an argument is never taken for a command",
+        neverACommand(server)
+    )
+    report.add(
+        "[spec: commands/rows-changed] a command tells how many rows it changed",
+        rowsChanged(server)
+    )
+    report.add(
+        "[spec: commands/rejected] a refused command leaves the connection good", rejected(server)
+    )
+    report.add("[spec: commands/copy] a command that copies is refused", copies(server))
+    report.add("[spec: commands/unread] a result need not be read to its end", unread(server))
+    report.add(
+        "[spec: commands/late-refusal] a command that is refused at its end has not succeeded",
+        refusedLate(server)
+    )
+    report.add("[spec: commands/lost] a lost connection is told from a refusal", lost(server))
+    report.add("[spec: commands/time] an answer that takes too long is given up", tooLong(server))
+
+fn neverACommand(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "victims", "name text")
+    evil: bytes = "x'); drop table victims; --"
+    try same(ran(db, "insert into victims values ($1)", [driver.Text(evil.clone())]), "1 rows")
+    try same(first(db, "select name from victims", []), f"Text {evil}")
     try same(
-        first(p, "select count(*) from victims where name = $1", [driver.Text("' or true --")]),
+        first(db, "select count(*) from victims where name = $1", [driver.Text("' or true --")]),
         "Integer 0"
     )
-    zero = ran(p, "select 1\0; drop table victims", [])
+    zero = ran(db, "select 1\0; drop table victims", [])
     return same(zero, "Rejected 54000 the command is too long, or has a zero in it")
 
-fn rowsChanged(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "counted", "n int")
-    try same(ran(p, "insert into counted select generate_series(1, 12)", []), "12 rows")
-    try same(ran(p, "update counted set n = n + 1 where n > $1", [driver.Integer(5)]), "7 rows")
-    try same(ran(p, "delete from counted where n = 1", []), "1 rows")
-    try same(ran(p, "", []), "0 rows")
-    return same(ran(p, "select * from counted", []), "0 rows")
+fn rowsChanged(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "counted", "n int")
+    try same(ran(db, "insert into counted select generate_series(1, 12)", []), "12 rows")
+    try same(ran(db, "update counted set n = n + 1 where n > $1", [driver.Integer(5)]), "7 rows")
+    try same(ran(db, "delete from counted where n = 1", []), "1 rows")
+    try same(ran(db, "", []), "0 rows")
+    return same(ran(db, "select * from counted", []), "0 rows")
 
-fn rejected(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "onlyOne", "n int primary key")
-    mut session = try opened(p)
+fn rejected(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "onlyOne", "n int primary key")
+    mut session = try opened(db)
     before = rowOf(mut session, "select pg_backend_pid()")
     said = doneBy(mut session, "insert into onlyOne values (1)")
     try same(said, "1 rows")
@@ -465,29 +548,7 @@ fn rejected(s: Server) -> Result[Void, Bytes]:
     after = rowOf(mut session, "select pg_backend_pid()")
     return same(after, before)
 
-fn opened(p: sql.Pool[postgres.Conn]) -> Result[sql.Session[postgres.Conn], Bytes]:
-    ensure result is Err or not result.value.open
-    match take p.session():
-        case Ok(session):
-            return Ok(session)
-        case Err(why):
-            return Err(problemText(why))
-
-fn rowOf(mut session: sql.Session[postgres.Conn], command: Bytes) -> Bytes:
-    ensure session.open == old(session).open
-    match session.query(command, []):
-        case Ok(_):
-            pass
-        case Err(why):
-            return problemText(why)
-    mut row: List[driver.Value] = []
-    match session.next(mut row):
-        case Ok(there):
-            return rowText(row) if there else "no row"
-        case Err(why):
-            return problemText(why)
-
-fn doneBy(mut session: sql.Session[postgres.Conn], command: Bytes) -> Bytes:
+fn doneBy(mut session: sql.Session[postgres.Conn], command: string) -> bytes:
     ensure session.open == old(session).open
     match session.exec(command, []):
         case Ok(done):
@@ -495,10 +556,10 @@ fn doneBy(mut session: sql.Session[postgres.Conn], command: Bytes) -> Bytes:
         case Err(why):
             return problemText(why)
 
-fn copies(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "copied", "n int")
-    mut session = try opened(p)
+fn copies(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "copied", "n int")
+    mut session = try opened(db)
     into = doneBy(mut session, "copy copied from stdin")
     try same(into, "Rejected 57014 COPY from stdin failed: this driver does not copy")
     from = doneBy(mut session, "copy (select generate_series(1, 5000)) to stdout")
@@ -506,81 +567,78 @@ fn copies(s: Server) -> Result[Void, Bytes]:
     said = rowOf(mut session, "select 1")
     return same(said, "Integer 1")
 
-fn unread(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    mut session = try opened(p)
+fn unread(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    mut session = try opened(db)
     before = rowOf(mut session, "select pg_backend_pid()")
     one = rowOf(mut session, "select n from generate_series(1, 1000000) n")
     try same(one, "Integer 1")
     after = rowOf(mut session, "select pg_backend_pid()")
     try same(after, before)
-    match p.rows("select n from generate_series(1, 10000) n", [], 3):
+    match db.rows("select n from generate_series(1, 10000) n", 3):
         case Ok(rows):
             try same(f"{len(rows)}", "3")
         case Err(why):
             return Err(problemText(why))
-    # A pool keeps a connection only if little is left.
-    q = poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second)
-    kept = first(q, "select pg_backend_pid()", [])
-    try same(begunOnly(q, 100), "Integer 1")
-    try same(first(q, "select pg_backend_pid()", []), kept)
-    try same(begunOnly(q, 10000000), "Integer 1")
-    if first(q, "select pg_backend_pid()", []) == kept:
+    second = poolAt(address(server, user, "sslmode=disable"), 1, 10 * time.second)
+    kept = first(second, "select pg_backend_pid()", [])
+    try same(begunOnly(second, 100), "Integer 1")
+    try same(first(second, "select pg_backend_pid()", []), kept)
+    try same(begunOnly(second, 10000000), "Integer 1")
+    if first(second, "select pg_backend_pid()", []) == kept:
         return Err("the pool has read all of a long result")
     return Ok
 
-# Reads one row of so many, and gives the session up.
-fn begunOnly(p: sql.Pool[postgres.Conn], many: int) -> Bytes:
-    match take p.session():
+fn begunOnly(db: sql.Pool[postgres.Conn], many: int) -> bytes:
+    match move db.session():
         case Ok(session):
             mut held = session
             return rowOf(mut held, f"select n from generate_series(1, {many}) n")
         case Err(why):
             return problemText(why)
 
-# The server looks at this constraint only when it commits, after the rows went out.
-fn refusedLate(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try family(p)
+fn refusedLate(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try family(db)
     insert = "insert into child values (5) returning n"
-    try same(first(p, insert, []), broken)
-    match p.rows(insert, [], 10):
+    try same(first(db, insert, []), broken)
+    match db.rows(insert, 10):
         case Ok(_):
             return Err("rows has reported a success")
         case Err(why):
             try same(problemText(why), broken)
-    match p.rows(insert, [], 1):
+    match db.rows(insert, 1):
         case Ok(_):
             return Err("rows with a limit has reported a success")
         case Err(why):
             try same(problemText(why), broken)
-    try same(ran(p, insert, []), broken)
-    mut session = try opened(p)
+    try same(ran(db, insert, []), broken)
+    mut session = try opened(db)
     one = rowOf(mut session, insert)
     try same(one, "Integer 5")
     ended = session.finish()
     try same(went(ended), broken)
     again = session.finish()
     try same(went(again), broken)
-    return same(first(p, "select count(*) from child", []), "Integer 0")
+    return same(first(db, "select count(*) from child", []), "Integer 0")
 
-fn family(p: sql.Pool[postgres.Conn]) -> Result[Void, Bytes]:
-    _ = ran(p, "drop table if exists child", [])
-    try table(p, "parent", "n int primary key")
-    return table(p, "child", "n int references parent deferrable initially deferred")
+fn family(db: sql.Pool[postgres.Conn]) -> Result[Void, bytes]:
+    _ = ran(db, "drop table if exists child", [])
+    try table(db, "parent", "n int primary key")
+    return table(db, "child", "n int references parent deferrable initially deferred")
 
-fn went(r: Result[Void, driver.Problem]) -> Bytes:
-    match r:
+fn went(outcome: Result[Void, driver.Problem]) -> bytes:
+    match outcome:
         case Ok:
             return "ok"
         case Err(why):
             return problemText(why)
 
-fn lost(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    mut session = try opened(p)
+fn lost(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    mut session = try opened(db)
     who = rowOf(mut session, "select pg_backend_pid()::text")
-    try ended(p, who)
+    try ended(db, who)
     said = rowOf(mut session, "select 1")
     try same(
         said,
@@ -588,43 +646,52 @@ fn lost(s: Server) -> Result[Void, Bytes]:
     )
     said2 = rowOf(mut session, "select 1")
     try same(said2, "Lost: the other side has gone away")
-    return same(first(p, "select 1", []), "Integer 1")
+    return same(first(db, "select 1", []), "Integer 1")
 
-# Has the server end the connection that has shown who it is.
-fn ended(p: sql.Pool[postgres.Conn], who: Bytes) -> Result[Void, Bytes]:
-    pid = driver.Text(strings.trimPrefix(who, "Text ").clone())
-    return same(first(p, "select pg_terminate_backend($1::int, 5000)", [pid]), "Bool true")
-
-fn tooLong(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 1, 500 * time.millisecond)
-    begun = time.ticks()
-    try same(first(p, "select pg_sleep(20)", []), "Lost: it took too long")
-    took = time.ticks() - begun
+fn tooLong(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, user, "sslmode=disable"), 1, 500 * time.millisecond)
+    begun = time.monotonic()
+    try same(first(db, "select pg_sleep(20)", []), "Lost: it took too long")
+    took = time.monotonic() - begun
     if took < 400 * time.millisecond or took > 5 * time.second:
-        return Err(f"it took {time.formatDuration(took)}")
-    return same(first(p, "select 1", []), "Integer 1")
+        return Err(f"it took {took.text()}")
+    return same(first(db, "select 1", []), "Integer 1")
 
-# Transactions
+fn testTransactions(mut report: Report, server: Server):
+    ensure true
+    report.add(
+        "[spec: transactions/levels] a transaction has the level that was asked for", levels(server)
+    )
+    report.add(
+        "[spec: transactions/kept] what is committed stays and the rest is undone", kept(server)
+    )
+    report.add(
+        "[spec: transactions/failed] a transaction that failed cannot be committed", failed(server)
+    )
+    report.add(
+        "[spec: transactions/refused] a refused commit leaves the connection good",
+        commitRefused(server)
+    )
 
-fn levels(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
+fn levels(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
     asks = "select current_setting('transaction_isolation'), current_setting('transaction_read_only')"
-    try level(p, driver.Usual, false, asks, "Text read committed, Text off")
-    try level(p, driver.ReadCommitted, true, asks, "Text read committed, Text on")
-    try level(p, driver.RepeatableRead, false, asks, "Text repeatable read, Text off")
-    try level(p, driver.Serializable, true, asks, "Text serializable, Text on")
-    try table(p, "untouched", "n int")
-    mut session = try opened(p)
-    begun = session.begin(driver.Usual, true)
+    try level(db, driver.Default, false, asks, "Text read committed, Text off")
+    try level(db, driver.ReadCommitted, true, asks, "Text read committed, Text on")
+    try level(db, driver.RepeatableRead, false, asks, "Text repeatable read, Text off")
+    try level(db, driver.Serializable, true, asks, "Text serializable, Text on")
+    try table(db, "untouched", "n int")
+    mut session = try opened(db)
+    begun = session.begin(driver.Default, true)
     try same(went(begun), "ok")
     said = doneBy(mut session, "insert into untouched values (1)")
     return same(said, "Rejected 25006 cannot execute INSERT in a read-only transaction")
 
 fn level(
-    p: sql.Pool[postgres.Conn], l: driver.Level, readOnly: bool, asks: Bytes, want: Bytes
-) -> Result[Void, Bytes]:
-    mut session = try opened(p)
-    begun = session.begin(l, readOnly)
+    db: sql.Pool[postgres.Conn], wanted: driver.Level, readOnly: bool, asks: string, want: bytes
+) -> Result[Void, bytes]:
+    mut session = try opened(db)
+    begun = session.begin(wanted, readOnly)
     if begun is Err:
         return Err(went(begun))
     got = rowOf(mut session, asks)
@@ -632,17 +699,17 @@ fn level(
     ended = session.commit()
     return same(went(ended), "ok")
 
-fn kept(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    try table(p, "ledger", "n int")
-    try change(p, 1, true)
-    try change(p, 2, false)
-    try unfinished(p)
-    return same(first(p, "select array_agg(n)::text from ledger", []), "Text {1}")
+fn kept(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    try table(db, "ledger", "n int")
+    try change(db, 1, true)
+    try change(db, 2, false)
+    try unfinished(db)
+    return same(first(db, "select array_agg(n)::text from ledger", []), "Text {1}")
 
-fn change(p: sql.Pool[postgres.Conn], n: int, keep: bool) -> Result[Void, Bytes]:
-    mut session = try opened(p)
-    begun = session.begin(driver.Usual, false)
+fn change(db: sql.Pool[postgres.Conn], n: int, keep: bool) -> Result[Void, bytes]:
+    mut session = try opened(db)
+    begun = session.begin(driver.Default, false)
     if begun is Err:
         return Err(went(begun))
     said = doneBy(mut session, f"insert into ledger values ({n})")
@@ -653,18 +720,17 @@ fn change(p: sql.Pool[postgres.Conn], n: int, keep: bool) -> Result[Void, Bytes]
     undone = session.rollback()
     return same(went(undone), "ok")
 
-# Gives a session up in the middle of a transaction.
-fn unfinished(p: sql.Pool[postgres.Conn]) -> Result[Void, Bytes]:
-    mut session = try opened(p)
-    begun = session.begin(driver.Usual, false)
+fn unfinished(db: sql.Pool[postgres.Conn]) -> Result[Void, bytes]:
+    mut session = try opened(db)
+    begun = session.begin(driver.Default, false)
     try same(went(begun), "ok")
     said = doneBy(mut session, "insert into ledger values (3)")
     return same(said, "1 rows")
 
-fn failed(s: Server) -> Result[Void, Bytes]:
-    p = pool(s)
-    mut session = try opened(p)
-    begun = session.begin(driver.Usual, false)
+fn failed(server: Server) -> Result[Void, bytes]:
+    db = pool(server)
+    mut session = try opened(db)
+    begun = session.begin(driver.Default, false)
     if begun is Err:
         return Err(went(begun))
     said = doneBy(mut session, "select 1 / 0")
@@ -679,20 +745,19 @@ fn failed(s: Server) -> Result[Void, Bytes]:
     said2 = rowOf(mut session, "select 1")
     return same(said2, "Integer 1")
 
-fn commitRefused(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 1, 10 * time.second)
-    try family(p)
-    before = first(p, "select pg_backend_pid()", [])
-    try same(tried(p), broken)
-    try same(first(p, "select pg_backend_pid()", []), before)
-    return same(first(p, "select count(*) from child", []), "Integer 0")
+fn commitRefused(server: Server) -> Result[Void, bytes]:
+    db = poolAt(address(server, user, "sslmode=disable"), 1, 10 * time.second)
+    try family(db)
+    before = first(db, "select pg_backend_pid()", [])
+    try same(tried(db), broken)
+    try same(first(db, "select pg_backend_pid()", []), before)
+    return same(first(db, "select count(*) from child", []), "Integer 0")
 
-# Commits what breaks a constraint, in a session that goes back to the pool.
-fn tried(p: sql.Pool[postgres.Conn]) -> Bytes:
-    match take p.session():
+fn tried(db: sql.Pool[postgres.Conn]) -> bytes:
+    match move db.session():
         case Ok(session):
             mut held = session
-            begun = held.begin(driver.Usual, false)
+            begun = held.begin(driver.Default, false)
             if begun is Err:
                 return went(begun)
             said = doneBy(mut held, "insert into child values (5)")
@@ -702,50 +767,3 @@ fn tried(p: sql.Pool[postgres.Conn]) -> Bytes:
             return went(done)
         case Err(why):
             return problemText(why)
-
-fn shared(s: Server) -> Result[Void, Bytes]:
-    p = poolAt(address(s, user, "sslmode=disable"), 4, 10 * time.second)
-    try table(p, "many", "n int, by int")
-    mut ts: List[Coroutine[Bytes]] = []
-    for i in range(200):
-        ts.push(spawn adds(p, i))
-    while len(ts) > 0:
-        decreases len(ts)
-        got = ts.pop().wait()
-        try same(got, "1 rows")
-    got = first(p, "select count(distinct n), count(distinct by) between 2 and 4 from many", [])
-    return same(got, "Integer 200, Bool true")
-
-# A pool
-
-fn adds(p: sql.Pool[postgres.Conn], n: int) -> Bytes:
-    return ran(
-        p,
-        "insert into many select $1::int, pg_backend_pid() from pg_sleep(0.01)",
-        [driver.Integer(n)]
-    )
-
-fn replaced(s: Server) -> Result[Void, Bytes]:
-    for mode in ["disable", f"verify-full&sslrootcert={s.roots}"]:
-        p = poolAt(address(s, user, f"sslmode={mode}"), 1, 10 * time.second)
-        who = first(p, "select pg_backend_pid()::text", [])
-        try ended(pool(s), who)
-        after = first(p, "select pg_backend_pid()::text", [])
-        if after == who or not strings.hasPrefix(after, "Text "):
-            return Err(f"after {who} came {after}")
-    return Ok
-
-fn busy(s: Server) -> Result[Void, Bytes]:
-    at = address(s, user, "sslmode=disable")
-    p = sql.Pool[postgres.Conn].new(
-        at, sql.Limits(1, 200 * time.millisecond, 10 * time.second, time.minute, time.minute)
-    )
-    mut session = try opened(p)
-    begun = time.ticks()
-    try same(first(p, "select 1", []), "Busy")
-    took = time.ticks() - begun
-    if took < 150 * time.millisecond or took > 5 * time.second:
-        return Err(f"it took {time.formatDuration(took)}")
-    # An answer may take longer than the wait for a connection.
-    slow = rowOf(mut session, "select 1 from pg_sleep(0.5)")
-    return same(slow, "Integer 1")
