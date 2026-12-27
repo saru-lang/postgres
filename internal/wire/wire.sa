@@ -1,34 +1,34 @@
-use std.encoding.binary
-use std.math.bits
+use std::encoding::binary
+use std::math::bits
 
-pub impl found(s: view Bytes) -> Found:
+pub impl found(s: view bytes) -> Found:
     if len(s) < 5:
         return More
-    size = binary.big32(s, 1)
+    size = binary.readBig32(s, 1)
     if size < 4 or size > mostSize:
         return Bad
     return More if len(s) < 1 + size else Message(s[0], 1 + size)
 
-impl cellsAt(s: view Bytes, at: int, n: int) -> Option[List[Cell]]:
+impl cellsAt(s: view bytes, at: int, n: int) -> Option[List[Cell]]:
     if at < 0:
         return None
     mut out: List[Cell] = []
     mut i = at
-    for k in range(n):
-        invariant 0 <= i <= len(s) or k == 0
-        invariant 0 <= i and joined(out, cellsAt(s, i, n - k)) == cellsAt(s, at, n)
+    for done in range(n):
+        invariant 0 <= i <= len(s) or done == 0
+        invariant 0 <= i and joined(out, cellsAt(s, i, n - done)) == cellsAt(s, at, n)
         proof:
             before = out
         if i > len(s) - 4:
             return None
-        size = binary.big32(s, i)
+        size = binary.readBig32(s, i)
         i += 4
-        if size == nothing:
+        if size == nullSize:
             out.push(None)
             proof:
                 assert all(
                     before + ([None] + r) == before + [None] + r
-                    for r in [cellsAt(s, i, n - k - 1).value]
+                    for r in [cellsAt(s, i, n - done - 1).value]
                 )
         else:
             if size > len(s) - i:
@@ -37,26 +37,25 @@ impl cellsAt(s: view Bytes, at: int, n: int) -> Option[List[Cell]]:
             i += size
     return Some(out) if i == len(s) else None
 
-# A loop over the parts of a message has read some, and what is left gives the rest.
 fn joined[T](done: List[T], rest: Option[List[T]]) -> Option[List[T]]:
     return None if rest is None else Some(done + rest.value)
 
-impl columnsAt(s: view Bytes, at: int, n: int) -> Option[List[Column]]:
+impl columnsAt(s: view bytes, at: int, n: int) -> Option[List[Column]]:
     if at < 0 or at > len(s):
         return None if n > 0 or at != len(s) else Some([])
     mut out: List[Column] = []
     mut i = at
-    for k in range(n):
+    for done in range(n):
         invariant 0 <= i <= len(s)
-        invariant joined(out, columnsAt(s, i, n - k)) == columnsAt(s, at, n)
+        invariant joined(out, columnsAt(s, i, n - done)) == columnsAt(s, at, n)
         end = zeroAt(s, i)
         if end > len(s) - 19:
             return None
-        out.push(Column(s[i:end].clone(), binary.big32(s, end + 7)))
+        out.push(Column(s[i:end].clone(), binary.readBig32(s, end + 7)))
         i = end + 19
     return Some(out) if i == len(s) else None
 
-fn zeroAt(s: view Bytes, at: int) -> int:
+fn zeroAt(s: view bytes, at: int) -> int:
     require 0 <= at <= len(s)
     ensure result == zeroFrom(s, at)
     mut i = at
@@ -68,7 +67,7 @@ fn zeroAt(s: view Bytes, at: int) -> int:
         i += 1
     return i
 
-impl fieldsAt(s: view Bytes, at: int) -> Option[List[Field]]:
+impl fieldsAt(s: view bytes, at: int) -> Option[List[Field]]:
     mut out: List[Field] = []
     mut i = at
     while 0 <= i and i < len(s):
@@ -83,8 +82,8 @@ impl fieldsAt(s: view Bytes, at: int) -> Option[List[Field]]:
         i = end + 1
     return None
 
-impl textsAt(s: view Bytes, at: int) -> Option[List[Bytes]]:
-    mut out: List[Bytes] = []
+impl textsAt(s: view bytes, at: int) -> Option[List[bytes]]:
+    mut out: List[bytes] = []
     mut i = at
     while 0 <= i and i < len(s):
         invariant joined(out, textsAt(s, i)) == textsAt(s, at)
@@ -98,27 +97,27 @@ impl textsAt(s: view Bytes, at: int) -> Option[List[Bytes]]:
         i = end + 1
     return None
 
-pub impl request(command: Bytes, args: List[Arg]) -> Option[Bytes]:
+pub impl request(command: bytes, args: List[Arg]) -> Option[bytes]:
     if not isPlain(command) or len(args) >= 0x10000:
         return None
     if not all(0 <= a.kind and a.kind < 0x100000000 for a in args):
         return None
-    mut body: Bytes = [0]
+    mut body: bytes = [0]
     putText(mut body, command)
-    binary.putBig16(mut body, len(args))
+    binary.appendBig16(mut body, len(args))
     putKinds(mut body, args)
     if len(body) > mostSize - 4:
         return None
-    mut out: Bytes = []
+    mut out: bytes = []
     proof:
         assert body == prepareBody(command, kinds(args))
     putMessage(mut out, 'P', body)
     proof:
         assert out == asked(Prepare(command, kinds(args)))
     body = [0, 0]
-    binary.putBig16(mut body, len(args))
+    binary.appendBig16(mut body, len(args))
     putRaws(mut body, args)
-    binary.putBig16(mut body, len(args))
+    binary.appendBig16(mut body, len(args))
     fits = putCells(mut body, args)
     if not fits:
         return None
@@ -136,7 +135,7 @@ pub impl request(command: Bytes, args: List[Arg]) -> Option[Bytes]:
     putMessage(mut out, 'S', "")
     return Some(out)
 
-proof commandStays(command: Bytes, args: List[Arg]):
+proof commandStays(command: bytes, args: List[Arg]):
     ks = kinds(args)
     rs = raws(args)
     cs = data(args)
@@ -161,7 +160,7 @@ proof commandStays(command: Bytes, args: List[Arg]):
     )
     assert request(command, args).value == asked(Prepare(command, ks)) + bound
 
-lemma prepareHeard(command: Bytes, ks: List[int]):
+lemma prepareHeard(command: bytes, ks: List[int]):
     require isText(command) and len(ks) < 0x10000 and all(0 <= x < 0x100000000 for x in ks)
     ensure heard('P', prepareBody(command, ks)) == Some(Prepare(command, ks))
     assert bits.two(16) == 0x10000 and bits.two(32) == 0x100000000
@@ -171,15 +170,13 @@ lemma prepareHeard(command: Bytes, ks: List[int]):
     textEnds(s, 1, command)
     front = [0] + text(command)
     assert len(front) == n + 2
-    between(front, binary.asBig(len(ks), 2), numbers(ks, 4, 0))
-    numberAt(s, n + 2, len(ks), 2)
+    countStands(s, front, len(ks), numbers(ks, 4, 0))
     assert s[n + 4:] == numbers(ks, 4, 0) + []
     numbersBack(s, ks, 4, 0, n + 4, [])
     assert ks[0:] == ks
     isPrepare(s, n + 1, command, ks)
 
-# A text ends where it was ended.
-lemma textEnds(s: Bytes, at: int, t: Bytes):
+lemma textEnds(s: bytes, at: int, t: bytes):
     require isText(t) and 0 <= at and at + len(t) < len(s) and s[at:at + len(t) + 1] == text(t)
     ensure zeroFrom(s, at) == at + len(t) and s[at:at + len(t)] == t
     decreases len(t)
@@ -192,25 +189,29 @@ lemma textEnds(s: Bytes, at: int, t: Bytes):
         assert part[1:] == text(t[1:])
         textEnds(s, at + 1, t[1:])
 
+lemma countStands(s: bytes, front: bytes, x: int, rest: bytes):
+    require 0 <= x < 0x10000 and s == front + binary.toBig(x, 2) + rest
+    ensure binary.readBig(s, len(front), 2) == x and s[len(front) + 2:] == rest
+    assert bits.two(16) == 0x10000
+    between(front, binary.toBig(x, 2), rest)
+    numberAt(s, len(front), x, 2)
+
 lemma between[T](a: List[T], b: List[T], c: List[T]):
     ensure (a + b + c)[len(a):len(a) + len(b)] == b and (a + b + c)[len(a) + len(b):] == c
     pass
 
-# Proofs
-
-# What asBig wrote is there for big wherever it stands.
-lemma numberAt(s: Bytes, at: int, x: int, n: int):
+lemma numberAt(s: bytes, at: int, x: int, n: int):
     require 0 <= n <= 4
         and 0 <= x < bits.two(8 * n)
         and 0 <= at
-        and s[at:at + n] == binary.asBig(x, n)
-    ensure binary.big(s, at, n) == x
+        and s[at:at + n] == binary.toBig(x, n)
+    ensure binary.readBig(s, at, n) == x
     binary.comesBack(x, n)
-    assert all(s[at + i] == binary.asBig(x, n)[0 + i] for i in range(n)):
+    assert all(s[at + i] == binary.toBig(x, n)[0 + i] for i in range(n)):
         assert s[at:at + n][i] == s[at + i]
-    binary.bigSame(s, at, binary.asBig(x, n), 0, n)
+    binary.bigSame(s, at, binary.toBig(x, n), 0, n)
 
-lemma numbersBack(s: Bytes, xs: List[int], width: int, k: int, at: int, rest: Bytes):
+lemma numbersBack(s: bytes, xs: List[int], width: int, k: int, at: int, rest: bytes):
     require (width == 2 or width == 4) and all(0 <= x < bits.two(8 * width) for x in xs)
     require 0 <= k <= len(xs) and 0 <= at <= len(s) and s[at:] == numbers(xs, width, k) + rest
     ensure numbersAt(s, at, width, len(xs) - k) == xs[k:]
@@ -220,7 +221,7 @@ lemma numbersBack(s: Bytes, xs: List[int], width: int, k: int, at: int, rest: By
     if k == len(xs):
         return
     whole = s[at:]
-    assert whole == binary.asBig(xs[k], width) + (numbers(xs, width, k + 1) + rest)
+    assert whole == binary.toBig(xs[k], width) + (numbers(xs, width, k + 1) + rest)
     assert s[at:at + width] == whole[:width]
     numberAt(s, at, xs[k], width)
     assert s[at + width:] == whole[width:]
@@ -232,9 +233,9 @@ lemma opens[T](xs: List[T], k: int):
     ensure xs[k:] == [xs[k]] + xs[k + 1:]
     pass
 
-lemma isPrepare(s: Bytes, end: int, command: Bytes, ks: List[int]):
+lemma isPrepare(s: bytes, end: int, command: bytes, ks: List[int]):
     require len(s) >= 4 and s[0] == 0 and zeroFrom(s, 1) == end and s[1:end] == command
-    require binary.big(s, end + 1, 2) == len(ks) and len(s) == end + 3 + 4 * len(ks)
+    require binary.readBig(s, end + 1, 2) == len(ks) and len(s) == end + 3 + 4 * len(ks)
     require numbersAt(s, end + 3, 4, len(ks)) == ks
     ensure heard('P', s) == Some(Prepare(command, ks))
     pass
@@ -254,10 +255,10 @@ lemma bindHeard(rs: List[int], cs: List[Cell]):
     ensure heard('B', bindBody(rs, cs)) == Some(Bind(rs, cs))
     assert bits.two(16) == 0x10000
     s = bindBody(rs, cs)
-    rest = binary.asBig(len(cs), 2) + cells(cs, 0) + [0, 0]
-    assert s[2:4] == binary.asBig(len(rs), 2)
+    rest = binary.toBig(len(cs), 2) + cells(cs, 0) + [0, 0]
+    assert s[2:4] == binary.toBig(len(rs), 2)
     numberAt(s, 2, len(rs), 2)
-    front = [0, 0] + binary.asBig(len(rs), 2)
+    front = [0, 0] + binary.toBig(len(rs), 2)
     assert len(front) == 4 and s == front + (numbers(rs, 2, 0) + rest)
     after(front, numbers(rs, 2, 0) + rest)
     numbersBack(s, rs, 2, 0, 4, rest)
@@ -277,7 +278,7 @@ lemma after[T](a: List[T], b: List[T]):
     ensure (a + b)[len(a):] == b
     pass
 
-lemma cellsBack(s: Bytes, cs: List[Cell], k: int, at: int):
+lemma cellsBack(s: bytes, cs: List[Cell], k: int, at: int):
     require areCells(cs) and 0 <= k <= len(cs) and 0 <= at <= len(s) and s[at:] == cells(cs, k)
     ensure cellsAt(s, at, len(cs) - k) == Some(cs[k:])
     decreases len(cs) - k
@@ -290,38 +291,38 @@ lemma cellsBack(s: Bytes, cs: List[Cell], k: int, at: int):
     opens(cs, k)
     match cs[k]:
         case None:
-            numberAt(s, at, nothing, 4)
+            numberAt(s, at, nullSize, 4)
             assert s[at + 4:] == s[at:][4:]
             cellsBack(s, cs, k + 1, at + 4)
         case Some(v):
             assert len(cs[k].value) <= mostSize
             numberAt(s, at, len(v), 4)
-            between(binary.asBig(len(v), 4), v, cells(cs, k + 1))
+            between(binary.toBig(len(v), 4), v, cells(cs, k + 1))
             assert s[at + 4:at + 4 + len(v)] == s[at:][4:4 + len(v)]
             assert s[at + 4 + len(v):] == s[at:][4 + len(v):]
             cellsBack(s, cs, k + 1, at + 4 + len(v))
             assert s[at + 4:at + 4 + len(v)] == v
             nextCell(s, at, len(v), len(cs) - k, cs[k + 1:])
 
-lemma nextCell(s: Bytes, at: int, size: int, n: int, rest: List[Cell]):
+lemma nextCell(s: bytes, at: int, size: int, n: int, rest: List[Cell]):
     require n > 0
         and 0 <= at
         and at + 4 + size <= len(s)
-        and binary.big(s, at, 4) == size
-        and 0 <= size < nothing
+        and binary.readBig(s, at, 4) == size
+        and 0 <= size < nullSize
     require cellsAt(s, at + 4 + size, n - 1) == Some(rest)
     ensure cellsAt(s, at, n) == Some([Some(s[at + 4:at + 4 + size])] + rest)
     pass
 
-lemma isBind(s: Bytes, rs: List[int], cs: List[Cell]):
-    require len(s) >= 8 and s[0] == 0 and s[1] == 0 and binary.big(s, 2, 2) == len(rs)
+lemma isBind(s: bytes, rs: List[int], cs: List[Cell]):
+    require len(s) >= 8 and s[0] == 0 and s[1] == 0 and binary.readBig(s, 2, 2) == len(rs)
     require 4 + 2 * len(rs) + 4 <= len(s) and s[len(s) - 2:] == [0, 0]
-    require numbersAt(s, 4, 2, len(rs)) == rs and binary.big(s, 4 + 2 * len(rs), 2) == len(cs)
+    require numbersAt(s, 4, 2, len(rs)) == rs and binary.readBig(s, 4 + 2 * len(rs), 2) == len(cs)
     require cellsAt(s[:len(s) - 2], 4 + 2 * len(rs) + 2, len(cs)) == Some(cs)
     ensure heard('B', s) == Some(Bind(rs, cs))
     pass
 
-lemma heardNext(kind: int, body: Bytes, a: Ask, rest: Bytes, others: List[Ask]):
+lemma heardNext(kind: int, body: bytes, a: Ask, rest: bytes, others: List[Ask]):
     require len(body) + 4 <= mostSize
         and heard(kind, body) == Some(a)
         and heardAll(rest) == Some(others)
@@ -329,104 +330,101 @@ lemma heardNext(kind: int, body: Bytes, a: Ask, rest: Bytes, others: List[Ask]):
     messageFound(kind, body, rest)
     isHeard(message(kind, body) + rest, kind, len(body) + 5, a, others)
 
-lemma messageFound(kind: int, body: Bytes, rest: Bytes):
+lemma messageFound(kind: int, body: bytes, rest: bytes):
     require len(body) + 4 <= mostSize
     ensure found(message(kind, body) + rest) == Message(kind, len(body) + 5)
     ensure (message(kind, body) + rest)[5:len(body) + 5] == body
     ensure (message(kind, body) + rest)[len(body) + 5:] == rest
     s = message(kind, body) + rest
     assert bits.two(32) == 0x100000000
-    front = [kind] + binary.asBig(len(body) + 4, 4)
+    front = [kind] + binary.toBig(len(body) + 4, 4)
     assert len(front) == 5 and s == front + (body + rest)
-    assert s[1:5] == binary.asBig(len(body) + 4, 4)
+    assert s[1:5] == binary.toBig(len(body) + 4, 4)
     numberAt(s, 1, len(body) + 4, 4)
     between(front, body, rest)
 
-lemma isHeard(s: Bytes, kind: int, end: int, a: Ask, others: List[Ask]):
+lemma isHeard(s: bytes, kind: int, end: int, a: Ask, others: List[Ask]):
     require s != "" and found(s) == Message(kind, end)
     require heard(kind, s[5:end]) == Some(a) and heardAll(s[end:]) == Some(others)
     ensure heardAll(s) == Some([a] + others)
     pass
 
-# Writing
-
-fn isPlain(s: view Bytes) -> bool:
+fn isPlain(s: view bytes) -> bool:
     ensure result == isText(s)
     return all(c != 0 for c in s)
 
-fn putText(mut out: Bytes, s: view Bytes):
+fn putText(mut out: bytes, s: view bytes):
     ensure out == old(out) + text(s)
     out.append(s)
     out.push(0)
 
-fn putKinds(mut out: Bytes, args: List[Arg]):
+fn putKinds(mut out: bytes, args: List[Arg]):
     require len(args) < 0x10000 and all(0 <= a.kind < 0x100000000 for a in args)
     ensure out == old(out) + numbers(kinds(args), 4, 0)
-    for i, a in args:
+    for i, arg in args:
         invariant out + numbers(kinds(args), 4, i) == old(out) + numbers(kinds(args), 4, 0)
         proof:
             assert kinds(args)[i] == args[i].kind
             assert numbers(kinds(args), 4, i)
-                == binary.asBig(a.kind, 4) + numbers(kinds(args), 4, i + 1)
-        binary.putBig32(mut out, a.kind)
+                == binary.toBig(arg.kind, 4) + numbers(kinds(args), 4, i + 1)
+        binary.appendBig32(mut out, arg.kind)
 
-fn putMessage(mut out: Bytes, kind: int, body: Bytes):
+fn putMessage(mut out: bytes, kind: int, body: bytes):
     require 0 <= kind < 256 and len(body) + 4 <= mostSize
     ensure out == old(out) + message(kind, body)
     out.push(kind)
-    binary.putBig32(mut out, len(body) + 4)
+    binary.appendBig32(mut out, len(body) + 4)
     out.append(body)
 
-fn putRaws(mut out: Bytes, args: List[Arg]):
+fn putRaws(mut out: bytes, args: List[Arg]):
     require len(args) < 0x10000
     ensure out == old(out) + numbers(raws(args), 2, 0)
-    for i, a in args:
+    for i, arg in args:
         invariant out + numbers(raws(args), 2, i) == old(out) + numbers(raws(args), 2, 0)
         proof:
             assert raws(args)[i] == rawness(args[i])
             assert numbers(raws(args), 2, i)
-                == binary.asBig(rawness(a), 2) + numbers(raws(args), 2, i + 1)
-        binary.putBig16(mut out, 1 if a.raw else 0)
+                == binary.toBig(rawness(arg), 2) + numbers(raws(args), 2, i + 1)
+        binary.appendBig16(mut out, 1 if arg.isBinary else 0)
 
-# The result is false if one is too large.
-fn putCells(mut out: Bytes, args: List[Arg]) -> bool:
+fn putCells(mut out: bytes, args: List[Arg]) -> bool:
     require len(args) < 0x10000
     ensure not result or out == old(out) + cells(data(args), 0)
     ensure result or len(cells(data(args), 0)) > mostSize
-    for i, a in args:
+    for i, arg in args:
         invariant out + cells(data(args), i) == old(out) + cells(data(args), 0)
         invariant len(old(out)) <= len(out)
         proof:
             assert data(args)[i] == args[i].data
-            assert cells(data(args), i) == cell(a.data) + cells(data(args), i + 1)
-        match a.data:
+            assert cells(data(args), i) == cell(arg.data) + cells(data(args), i + 1)
+        match arg.data:
             case None:
-                binary.putBig32(mut out, nothing)
-            case Some(v):
-                if len(v) > mostSize:
+                binary.appendBig32(mut out, nullSize)
+            case Some(value):
+                if len(value) > mostSize:
                     return false
-                binary.putBig32(mut out, len(v))
-                out.append(v)
+                binary.appendBig32(mut out, len(value))
+                out.append(value)
     return true
 
-pub impl secret(data: Bytes) -> Option[Bytes]:
+pub impl secret(data: bytes) -> Option[bytes]:
     if len(data) > mostSize - 4:
         return None
-    mut out: Bytes = []
+    mut out: bytes = []
     putMessage(mut out, 'p', data)
     return Some(out)
 
-pub impl refuseCopy() -> Bytes:
-    mut why: Bytes = []
+pub impl refuseCopy() -> bytes:
+    mut why: bytes = []
     putText(mut why, "this driver does not copy")
-    mut out: Bytes = []
+    mut out: bytes = []
     putMessage(mut out, 'f', why)
     proof:
         assert out == asked(NoCopy("this driver does not copy"))
     putMessage(mut out, 'S', "")
     return out
 
-proof requestIsNoRefusal(command: Bytes, args: List[Arg]):
+proof requestIsNoRefusal(command: bytes, args: List[Arg]):
     if canSend(command, args):
         prepared = asked(Prepare(command, kinds(args)))
         rest = asked(Bind(raws(args), data(args))) + asked(Describe) + asked(Execute) + asked(Sync)
@@ -434,8 +432,8 @@ proof requestIsNoRefusal(command: Bytes, args: List[Arg]):
         assert prepared[0] == 'P' and (prepared + rest)[0] == 'P'
         assert refuseCopy()[0] == 'f'
 
-pub impl start(ss: List[Setting]) -> Option[Bytes]:
-    mut body: Bytes = []
+pub impl start(ss: List[Setting]) -> Option[bytes]:
+    mut body: bytes = []
     for i, s in ss:
         invariant body + settings(ss, i) == settings(ss, 0)
         invariant all(s.name != "" and isText(s.name) and isText(s.value) for s in ss[:i])
@@ -448,9 +446,9 @@ pub impl start(ss: List[Setting]) -> Option[Bytes]:
     body.push(0)
     if len(body) + 8 > mostStart:
         return None
-    mut out: Bytes = []
-    binary.putBig32(mut out, len(body) + 8)
-    binary.putBig32(mut out, version)
+    mut out: bytes = []
+    binary.appendBig32(mut out, len(body) + 8)
+    binary.appendBig32(mut out, version)
     out.append(body)
     return Some(out)
 
@@ -458,13 +456,13 @@ proof settingsStay(ss: List[Setting]):
     s = start(ss).value
     body = settings(ss, 0)
     assert bits.two(32) == 0x100000000
-    assert s[0:4] == binary.asBig(len(body) + 8, 4)
+    assert s[0:4] == binary.toBig(len(body) + 8, 4)
     numberAt(s, 0, len(body) + 8, 4)
     assert s[8:] == body
     settingsBack(s, ss, 0, 8)
     assert ss[0:] == ss
 
-lemma settingsBack(s: Bytes, ss: List[Setting], k: int, at: int):
+lemma settingsBack(s: bytes, ss: List[Setting], k: int, at: int):
     require all(x.name != "" and isText(x.name) and isText(x.value) for x in ss)
     require 0 <= k <= len(ss) and 0 <= at <= len(s) and s[at:] == settings(ss, k)
     ensure settingsAt(s, at) == Some(ss[k:])
@@ -494,35 +492,27 @@ lemma settingsBack(s: Bytes, ss: List[Setting], k: int, at: int):
     assert at + n + 1 + m < len(s)
     nextSetting(s, at, at + n, at + n + 1 + m, ss[k + 1:])
 
-lemma nextSetting(s: Bytes, at: int, middle: int, end: int, rest: List[Setting]):
+lemma nextSetting(s: bytes, at: int, middle: int, end: int, rest: List[Setting]):
     require 0 <= at < len(s) and s[at] != 0 and zeroFrom(s, at) == middle
     require zeroFrom(s, middle + 1) == end and end < len(s) and settingsAt(s, end + 1) == Some(rest)
     ensure settingsAt(s, at) == Some([Setting(s[at:middle], s[middle + 1:end])] + rest)
     pass
 
-pub impl goodbye() -> Bytes
+pub impl goodbye() -> bytes
 
-pub impl askTls() -> Bytes:
-    mut out: Bytes = []
-    binary.putBig32(mut out, 8)
-    binary.putBig32(mut out, 80877103)
+pub impl askTls() -> bytes:
+    mut out: bytes = []
+    binary.appendBig32(mut out, 8)
+    binary.appendBig32(mut out, tlsVersion)
     return out
 
-pub impl reply(kind: int, s: view Bytes) -> Option[Reply]:
+pub impl reply(kind: int, s: view bytes) -> Option[Reply]:
     if kind == 'R':
         return signingIn(s)
     if kind == 'Z':
         return Some(Ready(s[0])) if len(s) == 1 else None
-    if kind == 'T' and len(s) >= 2:
-        return Some(Columns(try columnsAt(s, 2, count(s))))
-    if kind == 'D' and len(s) >= 2:
-        return Some(Row(try cellsAt(s, 2, count(s))))
-    if kind == 'C' and len(s) > 0:
-        if zeroAt(s, 0) == len(s) - 1:
-            return Some(Complete(s[:len(s) - 1].clone()))
-        return None
-    if kind == 'E':
-        return Some(Failed(try fieldsAt(s, 0)))
+    if kind == 'T' or kind == 'D' or kind == 'C' or kind == 'E':
+        return answered(kind, s)
     if kind == 'n':
         return Some(NoColumns)
     if kind == 'I':
@@ -531,18 +521,37 @@ pub impl reply(kind: int, s: view Bytes) -> Option[Reply]:
         return Some(CopyIn)
     if kind == 'H':
         return Some(CopyOut)
-    isAside = kind in "12AcdKNS"
-    return Some(Aside) if isAside else None
+    return Some(Aside) if isAside(kind) else None
 
-fn count(s: view Bytes) -> int:
+fn answered(kind: int, s: view bytes) -> Option[Reply]:
+    require kind == 'T' or kind == 'D' or kind == 'C' or kind == 'E'
+    ensure result == reply(kind, s)
+    if kind == 'E':
+        return Some(Failed(try fieldsAt(s, 0)))
+    if kind == 'C':
+        if len(s) > 0 and zeroAt(s, 0) == len(s) - 1:
+            return Some(Complete(s[:len(s) - 1].clone()))
+        return None
+    if len(s) < 2:
+        return None
+    if kind == 'T':
+        return Some(Columns(try columnsAt(s, 2, count(s))))
+    return Some(Row(try cellsAt(s, 2, count(s))))
+
+fn count(s: view bytes) -> int:
     require len(s) >= 2
-    ensure result == binary.big(s, 0, 2) and 0 <= result < 0x10000
-    return binary.big16(s, 0)
+    ensure result == binary.readBig(s, 0, 2) and 0 <= result < 0x10000
+    return binary.readBig16(s, 0)
 
-impl signingIn(s: view Bytes) -> Option[Reply]:
+fn isAside(kind: int) -> bool:
+    ensure result == (kind in "12AcdKNS")
+    asides: bytes = "12AcdKNS"
+    return kind in asides
+
+impl signingIn(s: view bytes) -> Option[Reply]:
     if len(s) < 4:
         return None
-    way = binary.big32(s, 0)
+    way = binary.readBig32(s, 0)
     if way == 0:
         return Some(Welcome)
     if way == 3:
@@ -553,44 +562,41 @@ impl signingIn(s: view Bytes) -> Option[Reply]:
         return Some(Challenge(s[4:].clone()))
     return Some(Verdict(s[4:].clone())) if way == 12 else Some(WantsOther(way))
 
-proof replyComesBack(r: Reply, rest: Bytes):
-    assert bits.two(16) == 0x10000 and bits.two(32) == 0x100000000
+proof replyComesBack(r: Reply, rest: bytes):
     match r:
         case WantsScram(ways):
-            body = binary.asBig(10, 4) + texts(ways, 0)
-            messageFound('R', body, rest)
-            numberAt(body, 0, 10, 4)
-            assert body[4:] == texts(ways, 0)
-            textsBack(body, ways, 0, 4)
-            assert ways[0:] == ways
+            waysRead(ways)
+            replyFound('R', binary.toBig(10, 4) + texts(ways, 0), rest, r)
         case Ready(state):
-            messageFound('Z', [state], rest)
+            replyFound('Z', [state], rest, r)
         case Columns(cs):
-            body = binary.asBig(len(cs), 2) + columns(cs, 0)
-            messageFound('T', body, rest)
-            numberAt(body, 0, len(cs), 2)
-            assert body[2:] == columns(cs, 0)
-            columnsBack(body, cs, 0, 2)
-            assert cs[0:] == cs
+            columnsRead(cs)
+            replyFound('T', binary.toBig(len(cs), 2) + columns(cs, 0), rest, r)
         case Row(cs):
-            body = binary.asBig(len(cs), 2) + cells(cs, 0)
-            messageFound('D', body, rest)
-            numberAt(body, 0, len(cs), 2)
-            assert body[2:] == cells(cs, 0)
-            cellsBack(body, cs, 0, 2)
-            assert cs[0:] == cs
+            rowRead(cs)
+            replyFound('D', binary.toBig(len(cs), 2) + cells(cs, 0), rest, r)
         case Complete(tag):
-            messageFound('C', text(tag), rest)
-            textEnds(text(tag), 0, tag)
-            assert text(tag)[:len(tag)] == tag
+            tagRead(tag)
+            replyFound('C', text(tag), rest, r)
         case Failed(fs):
-            messageFound('E', fields(fs, 0), rest)
             fieldsBack(fields(fs, 0), fs, 0, 0)
             assert fs[0:] == fs
+            replyFound('E', fields(fs, 0), rest, r)
         case _:
             pass
 
-lemma textsBack(s: Bytes, ts: List[Bytes], k: int, at: int):
+lemma waysRead(ways: List[bytes]):
+    require all(w != "" and isText(w) for w in ways)
+    ensure reply('R', binary.toBig(10, 4) + texts(ways, 0)) == Some(WantsScram(ways))
+    assert bits.two(32) == 0x100000000
+    body = binary.toBig(10, 4) + texts(ways, 0)
+    assert body[0:4] == binary.toBig(10, 4)
+    numberAt(body, 0, 10, 4)
+    assert body[4:] == texts(ways, 0)
+    textsBack(body, ways, 0, 4)
+    assert ways[0:] == ways
+
+lemma textsBack(s: bytes, ts: List[bytes], k: int, at: int):
     require all(t != "" and isText(t) for t in ts)
     require 0 <= k <= len(ts) and 0 <= at <= len(s) and s[at:] == texts(ts, k)
     ensure textsAt(s, at) == Some(ts[k:])
@@ -613,13 +619,33 @@ lemma textsBack(s: Bytes, ts: List[Bytes], k: int, at: int):
     assert s[at] != 0 and zeroFrom(s, at) == at + n and at + n < len(s)
     nextText(s, at, at + n, ts[k + 1:])
 
-lemma nextText(s: Bytes, at: int, end: int, rest: List[Bytes]):
+lemma nextText(s: bytes, at: int, end: int, rest: List[bytes]):
     require 0 <= at < len(s) and s[at] != 0 and zeroFrom(s, at) == end and end < len(s)
     require textsAt(s, end + 1) == Some(rest)
     ensure textsAt(s, at) == Some([s[at:end]] + rest)
     pass
 
-lemma columnsBack(s: Bytes, cs: List[Column], k: int, at: int):
+lemma replyFound(kind: int, body: bytes, rest: bytes, r: Reply):
+    require len(body) + 4 <= mostSize
+    require told(r) == Some(message(kind, body)) and reply(kind, body) == Some(r)
+    ensure found(told(r).value + rest) == Message(kind, len(told(r).value))
+    ensure (told(r).value + rest)[0] == kind
+    ensure reply(kind, (told(r).value + rest)[5:len(told(r).value)]) == Some(r)
+    messageFound(kind, body, rest)
+    assert (message(kind, body) + rest)[0] == kind and len(message(kind, body)) == len(body) + 5
+
+lemma columnsRead(cs: List[Column]):
+    require len(cs) < 0x10000 and all(isText(c.name) and 0 <= c.kind < 0x100000000 for c in cs)
+    ensure reply('T', binary.toBig(len(cs), 2) + columns(cs, 0)) == Some(Columns(cs))
+    assert bits.two(16) == 0x10000
+    body = binary.toBig(len(cs), 2) + columns(cs, 0)
+    assert body[0:2] == binary.toBig(len(cs), 2)
+    numberAt(body, 0, len(cs), 2)
+    assert body[2:] == columns(cs, 0)
+    columnsBack(body, cs, 0, 2)
+    assert cs[0:] == cs
+
+lemma columnsBack(s: bytes, cs: List[Column], k: int, at: int):
     require all(isText(c.name) and 0 <= c.kind < 0x100000000 for c in cs)
     require 0 <= k <= len(cs) and 0 <= at <= len(s) and s[at:] == columns(cs, k)
     ensure columnsAt(s, at, len(cs) - k) == Some(cs[k:])
@@ -635,7 +661,7 @@ lemma columnsBack(s: Bytes, cs: List[Column], k: int, at: int):
     assert isText(cs[k].name) and 0 <= cs[k].kind < 0x100000000
     assert whole
         == text(name)
-            + (binary.asBig(0, 6) + binary.asBig(cs[k].kind, 4) + binary.asBig(0, 8))
+            + (binary.toBig(0, 6) + binary.toBig(cs[k].kind, 4) + binary.toBig(0, 8))
             + rest
     assert s[at:at + n + 1] == whole[:n + 1]
     textEnds(s, at, name)
@@ -647,7 +673,24 @@ lemma columnsBack(s: Bytes, cs: List[Column], k: int, at: int):
     assert Column(s[at:at + n], cs[k].kind) == cs[k]
     assert columnsAt(s, at, len(cs) - k) == Some([cs[k]] + cs[k + 1:])
 
-lemma fieldsBack(s: Bytes, fs: List[Field], k: int, at: int):
+lemma rowRead(cs: List[Cell]):
+    require len(cs) < 0x10000 and areCells(cs)
+    ensure reply('D', binary.toBig(len(cs), 2) + cells(cs, 0)) == Some(Row(cs))
+    assert bits.two(16) == 0x10000
+    body = binary.toBig(len(cs), 2) + cells(cs, 0)
+    assert body[0:2] == binary.toBig(len(cs), 2)
+    numberAt(body, 0, len(cs), 2)
+    assert body[2:] == cells(cs, 0)
+    cellsBack(body, cs, 0, 2)
+    assert cs[0:] == cs
+
+lemma tagRead(tag: bytes):
+    require isText(tag)
+    ensure reply('C', text(tag)) == Some(Complete(tag))
+    textEnds(text(tag), 0, tag)
+    assert text(tag)[:len(tag)] == tag
+
+lemma fieldsBack(s: bytes, fs: List[Field], k: int, at: int):
     require all(f.kind != 0 and isText(f.text) for f in fs)
     require 0 <= k <= len(fs) and 0 <= at <= len(s) and s[at:] == fields(fs, k)
     ensure fieldsAt(s, at) == Some(fs[k:])
@@ -671,13 +714,13 @@ lemma fieldsBack(s: Bytes, fs: List[Field], k: int, at: int):
     assert s[at] != 0 and zeroFrom(s, at + 1) == at + n + 1 and at + n + 1 < len(s)
     nextField(s, at, at + n + 1, fs[k + 1:])
 
-lemma nextField(s: Bytes, at: int, end: int, rest: List[Field]):
+lemma nextField(s: bytes, at: int, end: int, rest: List[Field]):
     require 0 <= at < len(s) and s[at] != 0 and zeroFrom(s, at + 1) == end and end < len(s)
     require fieldsAt(s, end + 1) == Some(rest)
     ensure fieldsAt(s, at) == Some([Field(s[at], s[at + 1:end])] + rest)
     pass
 
-pub impl part(fs: List[Field], kind: int) -> Bytes:
+pub impl part(fs: List[Field], kind: int) -> bytes:
     for i, f in fs:
         invariant partFrom(fs, kind, i) == partFrom(fs, kind, 0)
         if f.kind == kind:

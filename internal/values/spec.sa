@@ -1,14 +1,9 @@
-# How the values of std.database.sql.driver go to the server, and how what it sends
-# becomes one of them.
+use internal::wire
+use std::encoding::binary
+use std::encoding::hex
+use std::sql::driver
+use std::time
 
-use internal.wire
-use std.database.sql.driver
-use std.encoding.binary
-use std.encoding.hex
-use std.strconv
-use std.time
-
-# The numbers that the server has for types.
 const boolean = 16
 const bytea = 17
 const int8 = 20
@@ -20,81 +15,73 @@ const float8 = 701
 const timestamp = 1114
 const timestamptz = 1184
 
-# In microseconds, as the server counts them.
-const since = 946684800000000  # it counts from the year 2000 on
+const year2000 = 946_684_800_000_000
 
-# A number or a text goes as a text, whose type the server takes from the command. Bytes
-# and times have a type of their own, because a text could mean something else than they
-# do. The server keeps microseconds, so what a time has beyond them is left out.
-fn sent(v: driver.Value) -> wire.Arg:
-    match v:
+fn allSent(vs: List[driver.Value]) -> List[wire.Arg]:
+    return [sent(v) for v in vs]
+
+fn sent(value: driver.Value) -> wire.Arg:
+    match value:
         case driver.Null:
             return wire.Arg(0, false, None)
         case driver.Bool(b):
-            return wire.Arg(0, false, Some(strconv.formatBool(b)))
+            return wire.Arg(0, false, Some(b.text()))
         case driver.Integer(n):
-            return wire.Arg(0, false, Some(strconv.formatInt(n, 10)))
+            return wire.Arg(0, false, Some(n.format(10)))
         case driver.Real(x):
-            return wire.Arg(0, false, Some(strconv.formatFloat(x)))
+            return wire.Arg(0, false, Some(x.text()))
         case driver.Text(s):
             return wire.Arg(0, false, Some(s))
         case driver.Blob(b):
             return wire.Arg(bytea, true, Some(b))
         case driver.Time(at):
             return wire.Arg(
-                timestamptz, true, Some(binary.asBig(time.unix(at, time.microsecond) - since, 8))
+                timestamptz, true, Some(binary.toBig(at.toUnix(time.microsecond) - year2000, 8))
             )
 
-fn allSent(vs: List[driver.Value]) -> List[wire.Arg]:
-    return [sent(v) for v in vs]
-
-# What a cell of a column of this type is. What the value cannot say, such as a time
-# that is infinite, is a text as the server wrote it.
-fn read(kind: int, c: wire.Cell) -> driver.Value:
-    match c:
+fn read(kind: int, cell: wire.Cell) -> driver.Value:
+    match cell:
         case None:
             return driver.Null
         case Some(s):
             known = ofKind(kind, s)
             return driver.Text(s) if known is None else known.value
 
-# What the server writes for a value is read as this value.
-
 pub law integerComesBack(n: int):
     require -0x8000000000000000 <= n <= 0x7fffffffffffffff
-    ensure read(int8, Some(strconv.formatInt(n, 10))) == driver.Integer(n)
+    ensure read(int8, Some(n.format(10))) == driver.Integer(n)
 
-pub law bytesComeBack(b: Bytes):
+pub law realComesBack(x: f64):
+    require not f64.isNan(x)
+    ensure read(float8, Some(x.text())) == driver.Real(x)
+
+pub law bytesComeBack(b: bytes):
     require all(0 <= c < 256 for c in b)
     ensure read(bytea, Some("\\x" + hex.encode(b))) == driver.Blob(b)
 
-pub law timeComesBack(t: time.Time):
-    require time.isTime(t)
-    s = time.formatTime(t)
-    ensure read(timestamptz, Some(s[:10] + " " + s[11:len(s) - 1] + "+00")) == driver.Time(t)
-    ensure read(timestamp, Some(s[:10] + " " + s[11:len(s) - 1])) == driver.Time(t)
+# Each time has such a day and such a clock, in the text that std::time writes for it. That cannot
+# be said here, because no promise of std::time says where the parts of that text stand.
+pub law timeComesBack(day: bytes, clock: bytes, at: time.Time):
+    require len(day) == 10 and time.parseTime(day + "T" + clock + "Z") == Some(at)
+    ensure read(timestamptz, Some(day + " " + clock + "+00")) == driver.Time(at)
+    ensure read(timestamp, Some(day + " " + clock)) == driver.Time(at)
 
-fn ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
+fn ofKind(kind: int, s: bytes) -> Option[driver.Value]:
     if kind == boolean:
         return Some(driver.Bool(s == "t")) if s == "t" or s == "f" else None
     if kind in [int2, int4, int8, oid]:
-        n = strconv.parseInt(s, 10)
+        n = int.parse(s, 10)
         return Some(driver.Integer(n.value)) if n is Ok else None
     if kind in [float4, float8]:
-        x = strconv.parseFloat(short(s))
+        x = f64.parse(s)
         return Some(driver.Real(x.value)) if x is Ok else None
     if kind == bytea and s[:2] == "\\x":
         return Some(driver.Blob(try hex.decode(s[2:])))
     if kind == timestamp or kind == timestamptz:
-        return Some(driver.Time(try time.parseTime(usual(s, kind == timestamptz))))
+        return Some(driver.Time(try time.parseTime(rfc3339(s, kind == timestamptz))))
     return None
 
-fn short(s: Bytes) -> Bytes:
-    return "Inf" if s == "Infinity" else "-Inf" if s == "-Infinity" else s
-
-# As in 2026-12-23T19:04:05.25Z for 2026-12-23 19:04:05.25+00. Without a zone it is a
-# time in UTC.
-fn usual(s: Bytes, zoned: bool) -> Bytes:
+fn rfc3339(s: bytes, zoned: bool) -> bytes:
     if len(s) < 11 or s[10] != ' ':
         return ""
     if not zoned:
@@ -103,3 +90,11 @@ fn usual(s: Bytes, zoned: bool) -> Bytes:
     if at < 11 or s[at] != '+' and s[at] != '-':
         return s[:10] + "T" + s[11:]
     return s[:10] + "T" + s[11:at] + ("Z" if s[at:] == "+00" else s[at:] + ":00")
+
+pub law zoneIsWrittenInFull():
+    ensure rfc3339("2026-12-23 19:04:05.25", false) == "2026-12-23T19:04:05.25Z"
+    ensure rfc3339("2026-12-23 19:04:05.25+00", true) == "2026-12-23T19:04:05.25Z"
+    ensure rfc3339("2026-12-23 19:04:05.25-03", true) == "2026-12-23T19:04:05.25-03:00"
+
+pub law timesCountFromTheYear2000():
+    ensure time.Date(2000, 1, 1).toDayNumber() * 86_400_000_000 == year2000

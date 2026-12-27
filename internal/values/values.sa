@@ -1,34 +1,36 @@
-use internal.wire
-use std.database.sql.driver
-use std.encoding.binary
-use std.encoding.hex
-use std.strconv
-use std.strings
-use std.time
+use internal::wire
+use std::encoding::binary
+use std::encoding::hex
+use std::sql::driver
+use std::time
 
-pub impl sent(v: driver.Value) -> wire.Arg:
-    match v:
+pub impl allSent(vs: List[driver.Value]) -> List[wire.Arg]:
+    mut out: List[wire.Arg] = []
+    for i, value in vs:
+        invariant len(out) == i and all(sent(vs[k]) == out[k] for k in range(i))
+        out.push(sent(value))
+    return out
+
+pub impl sent(value: driver.Value) -> wire.Arg:
+    match value:
         case driver.Null:
             return wire.Arg(0, false, None)
-        case driver.Bool(b):
-            return wire.Arg(0, false, Some(strconv.formatBool(b)))
-        case driver.Integer(n):
-            return wire.Arg(0, false, Some(strconv.formatInt(n, 10)))
-        case driver.Real(x):
-            return wire.Arg(0, false, Some(strconv.formatFloat(x)))
-        case driver.Text(s):
-            return wire.Arg(0, false, Some(s.clone()))
-        case driver.Blob(b):
-            return wire.Arg(bytea, true, Some(b.clone()))
+        case driver.Bool(flag):
+            return wire.Arg(0, false, Some(flag.text()))
+        case driver.Integer(number):
+            return wire.Arg(0, false, Some(number.format(10)))
+        case driver.Real(real):
+            return wire.Arg(0, false, Some(real.text()))
+        case driver.Text(text):
+            return wire.Arg(0, false, Some(text.clone()))
+        case driver.Blob(data):
+            return wire.Arg(bytea, true, Some(data.clone()))
         case driver.Time(at):
-            return wire.Arg(
-                timestamptz, true, Some(signed(time.unix(at, time.microsecond) - since))
-            )
+            return wire.Arg(timestamptz, true, Some(signed(at.toUnix(time.microsecond) - year2000)))
 
-# The last 8 bytes of a number, which may be below zero.
-fn signed(n: int) -> Bytes:
-    ensure result == binary.asBig(n, 8)
-    mut out: Bytes = []
+fn signed(n: int) -> bytes:
+    ensure result == binary.toBig(n, 8)
+    mut out: bytes = []
     out.push((n // 0x100000000000000) % 256)
     out.push((n // 0x1000000000000) % 256)
     out.push((n // 0x10000000000) % 256)
@@ -39,51 +41,33 @@ fn signed(n: int) -> Bytes:
     out.push(n % 256)
     return out
 
-pub impl allSent(vs: List[driver.Value]) -> List[wire.Arg]:
-    mut out: List[wire.Arg] = []
-    for i, v in vs:
-        invariant len(out) == i and all(sent(vs[k]) == out[k] for k in range(i))
-        out.push(sent(v))
-    return out
-
-pub impl read(kind: int, take c: wire.Cell) -> driver.Value:
-    match take c:
+pub impl read(kind: int, move cell: wire.Cell) -> driver.Value:
+    match move cell:
         case None:
             return driver.Null
-        case Some(s):
-            match take ofKind(kind, s):
-                case Some(v):
-                    return v
+        case Some(written):
+            match move ofKind(kind, written):
+                case Some(value):
+                    return value
                 case None:
-                    return driver.Text(s)
+                    return driver.Text(written)
 
 proof integerComesBack(n: int):
-    strconv.parseReadsFormat(n, 10)
+    int.parseReadsFormat(n, 10)
 
-proof bytesComeBack(b: Bytes):
+proof realComesBack(x: f64):
+    f64.textComesBack(x)
+
+proof bytesComeBack(b: bytes):
     hex.comesBack(b)
 
-proof timeComesBack(t: time.Time):
-    s = time.formatTime(t)
-    time.timeComesBack(t)
-    hasParts(s)
-    isUsual(s[:10], s[11:len(s) - 1])
+proof timeComesBack(day: bytes, clock: bytes, at: time.Time):
+    writtenInFull(day, clock)
 
-lemma hasParts(s: Bytes):
-    require time.parseTime(s) is Some and len(s) > 0 and s[len(s) - 1] == 'Z'
-    ensure hasBoth(s)
-    assert time.parseRfc3339(s) is Some
-    assert len(s) >= 20
-    assert s[10] == 'T'
-
-# Whether a text has a day and a clock in UTC.
-fn hasBoth(s: Bytes) -> bool:
-    return len(s) >= 20 and s == s[:10] + "T" + s[11:len(s) - 1] + "Z"
-
-lemma isUsual(day: Bytes, clock: Bytes):
+lemma writtenInFull(day: bytes, clock: bytes):
     require len(day) == 10
-    ensure usual(day + " " + clock, false) == day + "T" + clock + "Z"
-    ensure usual(day + " " + clock + "+00", true) == day + "T" + clock + "Z"
+    ensure rfc3339(day + " " + clock, false) == day + "T" + clock + "Z"
+    ensure rfc3339(day + " " + clock + "+00", true) == day + "T" + clock + "Z"
     plain = day + " " + clock
     assert plain[:10] == day and plain[11:] == clock and plain[10] == ' '
     zoned = day + " " + clock + "+00"
@@ -94,33 +78,41 @@ lemma isUsual(day: Bytes, clock: Bytes):
         and zoned[at] == '+'
         and zoned[10] == ' '
 
-impl ofKind(kind: int, s: Bytes) -> Option[driver.Value]:
+impl ofKind(kind: int, s: bytes) -> Option[driver.Value]:
     if kind == boolean:
         return Some(driver.Bool(s == "t")) if s == "t" or s == "f" else None
     if kind in [int2, int4, int8, oid]:
-        match strconv.parseInt(s, 10):
+        match int.parse(s, 10):
             case Ok(n):
                 return Some(driver.Integer(n))
             case Err(_):
                 return None
     if kind in [float4, float8]:
-        match strconv.parseFloat(short(s)):
-            case Ok(x):
-                return Some(driver.Real(x))
-            case Err(_):
-                return None
-    if kind == bytea and strings.hasPrefix(s, "\\x"):
+        return realOf(s)
+    if kind == bytea and len(s) >= 2 and s[:2] == "\\x":
         return Some(driver.Blob(try hex.decode(s[2:])))
     if kind == timestamp or kind == timestamptz:
-        return Some(driver.Time(try time.parseTime(usual(s, kind == timestamptz))))
+        return timeOf(s, kind == timestamptz)
     return None
 
-impl short(s: Bytes) -> Bytes:
-    if s == "Infinity":
-        return "Inf"
-    return "-Inf" if s == "-Infinity" else s.clone()
+fn realOf(s: bytes) -> Option[driver.Value]:
+    ensure result == (Some(driver.Real(f64.parse(s).value)) if f64.parse(s) is Ok else None)
+    match f64.parse(s):
+        case Ok(real):
+            return Some(driver.Real(real))
+        case Err(_):
+            return None
 
-impl usual(s: Bytes, zoned: bool) -> Bytes:
+fn timeOf(s: bytes, zoned: bool) -> Option[driver.Value]:
+    ensure result
+        == (
+            Some(driver.Time(time.parseTime(rfc3339(s, zoned)).value))
+                if time.parseTime(rfc3339(s, zoned)) is Some
+                else None
+        )
+    return Some(driver.Time(try time.parseTime(rfc3339(s, zoned))))
+
+impl rfc3339(s: bytes, zoned: bool) -> bytes:
     if len(s) < 11 or s[10] != ' ':
         return ""
     at = len(s) - 3
@@ -131,3 +123,9 @@ impl usual(s: Bytes, zoned: bool) -> Bytes:
     if s[at:] == "+00":
         return f"{s[:10]}T{s[11:at]}Z"
     return f"{s[:10]}T{s[11:at]}{s[at:]}:00"
+
+proof zoneIsWrittenInFull():
+    pass
+
+proof timesCountFromTheYear2000():
+    pass

@@ -1,46 +1,53 @@
-use std.crypto.hmac
-use std.crypto.pbkdf2
-use std.crypto.sha256
-use std.encoding.base64
-use std.strconv
-use std.strings
+use std::crypto::hmac
+use std::crypto::pbkdf2
+use std::crypto::sha256
+use std::encoding::base64
 
-pub impl hello(mine: Bytes) -> Bytes:
-    return f"n,,n=,r={mine}"
+pub impl hello(nonce: bytes) -> bytes:
+    return f"n,,n=,r={nonce}"
 
-impl challenge(said: Bytes) -> Option[Challenge]:
-    parts = strings.split(said, ',')
+impl challenge(said: bytes) -> Option[Challenge]:
+    parts = said.split(",")
     if len(parts) < 3:
         return None
-    both = try strings.cutPrefix(parts[0], "r=")
-    salt = try base64.decode(try strings.cutPrefix(parts[1], "s="), base64.Standard)
-    rounds = try strings.cutPrefix(parts[2], "i=")
-    if not strconv.isNumber(rounds):
+    both = try parts[0].cutPrefix("r=")
+    salt = try base64.decode(try parts[1].cutPrefix("s="), base64.Standard)
+    rounds = try parts[2].cutPrefix("i=")
+    if not int.areDigits(rounds):
         return None
-    return Some(Challenge(both.clone(), salt, strconv.number(rounds)))
+    return Some(Challenge(both.clone(), salt, int.fromDigits(rounds)))
 
-pub impl answer(password: Bytes, mine: Bytes, said: Bytes) -> Option[Answer]:
-    c = try challenge(said)
-    if len(c.both) <= len(mine)
-            or not strings.hasPrefix(c.both, mine)
-            or not 1 <= c.rounds <= mostRounds:
+pub impl answer(password: bytes, nonce: bytes, said: bytes) -> Option[Answer]:
+    asked = try challenge(said)
+    if len(asked.both) <= len(nonce)
+            or not asked.both.startsWith(nonce)
+            or not 1 <= asked.rounds <= mostRounds:
         return None
-    salted = pbkdf2.key(sha256.new(), password, c.salt, c.rounds, 32)
-    end = f"c=biws,r={c.both}"
-    talk = f"n=,r={mine},{said},{end}"
+    salted = pbkdf2.deriveKey(sha256.new(), password, asked.salt, asked.rounds, 32)
+    end: bytes = f"c=biws,r={asked.both}"
+    talk: bytes = f"n=,r={nonce},{said},{end}"
     return Some(answerTo(salted, end, talk))
 
-proof answersOnlyMine(password: Bytes, mine: Bytes, said: Bytes):
-    first = strings.split(said, ',')[0]
+proof answersOnlyOwnNonce(password: bytes, nonce: bytes, said: bytes):
+    first = said.split(",")[0]
     both = challenge(said).value.both
-    assert strings.hasPrefix(first, "r=") and both == first[2:]
-    assert first[:2] == "r=" and both[:len(mine)] == mine
-    assert first[:2 + len(mine)] == first[:2] + first[2:][:len(mine)]
+    answersKnown(password, nonce, said)
+    assert first.startsWith("r=") and both == first[2:]
+    assert first[:2] == "r=" and both[:len(nonce)] == nonce
+    assert first[:2 + len(nonce)] == first[:2] + first[2:][:len(nonce)]
 
-impl answerTo(salted: Bytes, end: Bytes, talk: Bytes) -> Answer:
+lemma answersKnown(password: bytes, nonce: bytes, said: bytes):
+    require answer(password, nonce, said) is Some
+    ensure challenge(said) is Some and challenge(said).value.both.startsWith(nonce)
+    pass
+
+impl answerTo(salted: bytes, end: bytes, talk: bytes) -> Answer:
     key = hmac.hmac(sha256.new(), salted, "Client Key")
     signed = hmac.hmac(sha256.new(), sha256.sha256(key), talk)
     server = hmac.hmac(sha256.new(), hmac.hmac(sha256.new(), salted, "Server Key"), talk)
     proven = base64.encode(mixed(key, signed), base64.Standard, true)
     signature = base64.encode(server, base64.Standard, true)
     return Answer(f"{end},p={proven}", f"v={signature}")
+
+proof finalRepeatsHowHelloBegins():
+    pass

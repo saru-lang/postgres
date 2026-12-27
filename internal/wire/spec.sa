@@ -1,104 +1,95 @@
-# The messages of the protocol 3.0 of PostgreSQL: how they are written, and what the
-# other side reads in them.
+use std::encoding::binary
 
-use std.encoding.binary
-
-pub const mostSize = 0x3fffffff  # the server takes no longer message
-const nothing = 0xffffffff  # the size of a cell that is NULL
-
-# The first message of a connection, which has no kind
+pub const mostSize = 0x3fffffff
+pub const idle = 'I'
+pub const severity = 'V'
+pub const code = 'C'
+pub const explanation = 'M'
+const nullSize = 0xffffffff
 
 const version = 0x30000
-const mostStart = 10000  # the server takes no longer first message
+const tlsVersion = 80877103
+const mostStart = 10000
 
-# One value of a row, or beside a command. None is NULL.
-pub type Cell = Option[Bytes]
+# That a server takes the bytes below for what they are here called, that it finds out the type of an
+# argument whose kind is 0, and that isBinary is the form in which it keeps a value, is only tested.
+pub type Cell = Option[bytes]
 
-# A value beside a command. kind is the number of its type, or 0 to let the server
-# find out what is wanted. raw says that data has the form in which the server keeps
-# such a value, and not that of a text.
-pub type Arg(kind: int, raw: bool, data: Cell)
+pub type Arg(kind: int, isBinary: bool, data: Cell)
 
-pub type Setting(name: Bytes, value: Bytes)
+pub type Setting(name: bytes, value: bytes)
 
-pub type Column(name: Bytes, kind: int)
+pub type Column(name: bytes, kind: int)
 
-# A part of what the server says is wrong. kind is a letter: 'C' for the code, 'M'
-# for the text, 'V' for how bad it is.
-pub type Field(kind: int, text: Bytes)
+pub type Field(kind: int, text: bytes)
 
-# What this side says once it is connected.
-pub type Ask = Secret(data: Bytes)  # what a way of signing in wants to have
-    | Prepare(command: Bytes, kinds: List[int])
+pub type Ask = Secret(data: bytes)
+    | Prepare(command: bytes, kinds: List[int])
     | Bind(raws: List[int], cells: List[Cell])
     | Describe
     | Execute
     | Sync
-    | NoCopy(why: Bytes)
+    | NoCopy(why: bytes)
 
-# What the server says.
 pub type Reply = Welcome
     | WantsPassword
-    | WantsScram(ways: List[Bytes])
-    | Challenge(data: Bytes)
-    | Verdict(data: Bytes)
+    | WantsScram(ways: List[bytes])
+    | Challenge(data: bytes)
+    | Verdict(data: bytes)
     | WantsOther(way: int)
-    | Ready(state: int)  # 'I' outside of a transaction, 'T' in one, 'E' in one that failed
+    | Ready(state: int)
     | Columns(columns: List[Column])
     | NoColumns
     | Row(cells: List[Cell])
-    | Complete(tag: Bytes)
+    | Complete(tag: bytes)
     | Empty
     | Failed(fields: List[Field])
     | CopyIn
     | CopyOut
-    | Aside  # what nobody waits for, such as a notice
+    | Aside
 
-# What stands at the start of some bytes: a message with its kind, and where the next
-# one begins.
 pub type Found = More | Bad | Message(kind: int, end: int)
 
-# Any bytes have an answer.
-fn found(s: Bytes) -> Found:
+fn found(s: bytes) -> Found:
     if len(s) < 5:
         return More
-    size = binary.big(s, 1, 4)
+    size = binary.readBig(s, 1, 4)
     if size < 4 or size > mostSize:
         return Bad
     return More if len(s) < 1 + size else Message(s[0], 1 + size)
 
-# n cells that begin at a place and end with s.
-fn cellsAt(s: Bytes, at: int, n: int) -> Option[List[Cell]]:
+fn cellsAt(s: bytes, at: int, n: int) -> Option[List[Cell]]:
     decreases n
     if n <= 0:
         return Some([]) if at == len(s) else None
     if at < 0 or at + 4 > len(s):
         return None
-    size = binary.big(s, at, 4)
-    if size == nothing:
+    size = binary.readBig(s, at, 4)
+    if size == nullSize:
         return Some([None] + try cellsAt(s, at + 4, n - 1))
     if at + 4 + size > len(s):
         return None
     return Some([Some(s[at + 4:at + 4 + size])] + try cellsAt(s, at + 4 + size, n - 1))
 
-fn columnsAt(s: Bytes, at: int, n: int) -> Option[List[Column]]:
+fn columnsAt(s: bytes, at: int, n: int) -> Option[List[Column]]:
     decreases n
     if n <= 0:
         return Some([]) if at == len(s) else None
     end = zeroFrom(s, at)
     if at < 0 or end + 19 > len(s):
         return None
-    return Some([Column(s[at:end], binary.big(s, end + 7, 4))] + try columnsAt(s, end + 19, n - 1))
+    return Some(
+        [Column(s[at:end], binary.readBig(s, end + 7, 4))] + try columnsAt(s, end + 19, n - 1)
+    )
 
-# Where the next zero is, or len(s).
-fn zeroFrom(s: Bytes, at: int) -> end: int:
+fn zeroFrom(s: bytes, at: int) -> end: int:
     decreases len(s) - at
     ensure at <= end and (at > len(s) or end <= len(s))
     if at < 0 or at >= len(s) or s[at] == 0:
         return at
     return zeroFrom(s, at + 1)
 
-fn fieldsAt(s: Bytes, at: int) -> Option[List[Field]]:
+fn fieldsAt(s: bytes, at: int) -> Option[List[Field]]:
     decreases len(s) - at
     if at < 0 or at >= len(s):
         return None
@@ -109,7 +100,7 @@ fn fieldsAt(s: Bytes, at: int) -> Option[List[Field]]:
         return None
     return Some([Field(s[at], s[at + 1:end])] + try fieldsAt(s, end + 1))
 
-fn textsAt(s: Bytes, at: int) -> Option[List[Bytes]]:
+fn textsAt(s: bytes, at: int) -> Option[List[bytes]]:
     decreases len(s) - at
     if at < 0 or at >= len(s):
         return None
@@ -120,8 +111,7 @@ fn textsAt(s: Bytes, at: int) -> Option[List[Bytes]]:
         return None
     return Some([s[at:end]] + try textsAt(s, end + 1))
 
-# All that the server reads in some bytes.
-pub fn heardAll(s: Bytes) -> Option[List[Ask]]:
+pub fn heardAll(s: bytes) -> Option[List[Ask]]:
     decreases len(s)
     if s == "":
         return Some([])
@@ -131,21 +121,20 @@ pub fn heardAll(s: Bytes) -> Option[List[Ask]]:
         case _:
             return None
 
-# What the server reads in the first of these messages.
-fn heard(kind: int, s: Bytes) -> Option[Ask]:
+fn heard(kind: int, s: bytes) -> Option[Ask]:
     if kind == 'p':
         return Some(Secret(s))
     if kind == 'P' and len(s) >= 4 and s[0] == 0:
         end = zeroFrom(s, 1)
-        if end + 3 > len(s) or end + 3 + 4 * binary.big(s, end + 1, 2) != len(s):
+        if end + 3 > len(s) or end + 3 + 4 * binary.readBig(s, end + 1, 2) != len(s):
             return None
-        return Some(Prepare(s[1:end], numbersAt(s, end + 3, 4, binary.big(s, end + 1, 2))))
+        return Some(Prepare(s[1:end], numbersAt(s, end + 3, 4, binary.readBig(s, end + 1, 2))))
     if kind == 'B' and len(s) >= 8 and s[0] == 0 and s[1] == 0:
-        count = binary.big(s, 2, 2)
+        count = binary.readBig(s, 2, 2)
         at = 4 + 2 * count
         if at + 4 > len(s) or s[len(s) - 2:] != [0, 0]:
             return None
-        cs = try cellsAt(s[:len(s) - 2], at + 2, binary.big(s, at, 2))
+        cs = try cellsAt(s[:len(s) - 2], at + 2, binary.readBig(s, at, 2))
         return Some(Bind(numbersAt(s, 4, 2, count), cs))
     if kind == 'D' and s == "P\0":
         return Some(Describe)
@@ -157,13 +146,12 @@ fn heard(kind: int, s: Bytes) -> Option[Ask]:
         return Some(NoCopy(s[:len(s) - 1]))
     return None
 
-fn numbersAt(s: Bytes, at: int, width: int, n: int) -> List[int]:
+fn numbersAt(s: bytes, at: int, width: int, n: int) -> List[int]:
     decreases n
     if n <= 0:
         return []
-    return [binary.big(s, at, width)] + numbersAt(s, at + width, width, n - 1)
+    return [binary.readBig(s, at, width)] + numbersAt(s, at + width, width, n - 1)
 
-# What the messages of a command have of its arguments.
 pub fn kinds(args: List[Arg]) -> List[int]:
     return [a.kind for a in args]
 
@@ -171,14 +159,12 @@ pub fn raws(args: List[Arg]) -> List[int]:
     return [rawness(a) for a in args]
 
 fn rawness(a: Arg) -> int:
-    return 1 if a.raw else 0
+    return 1 if a.isBinary else 0
 
 pub fn data(args: List[Arg]) -> List[Cell]:
     return [a.data for a in args]
 
-# All that is said to run a command. None if there is too much of it, or a zero in the
-# command, which would end it there.
-fn request(command: Bytes, args: List[Arg]) -> Option[Bytes]:
+fn request(command: bytes, args: List[Arg]) -> Option[bytes]:
     if not canSend(command, args):
         return None
     return Some(
@@ -189,63 +175,53 @@ fn request(command: Bytes, args: List[Arg]) -> Option[Bytes]:
             + asked(Sync)
     )
 
-# Whatever the arguments are, the server reads the command as it was given, and each
-# argument in its own place.
-pub law commandStays(command: Bytes, args: List[Arg]):
+pub law commandStays(command: bytes, args: List[Arg]):
     require request(command, args) is Some
     ensure heardAll(request(command, args).value)
         == Some(
             [Prepare(command, kinds(args)), Bind(raws(args), data(args)), Describe, Execute, Sync]
         )
 
-fn canSend(command: Bytes, args: List[Arg]) -> bool:
+fn canSend(command: bytes, args: List[Arg]) -> bool:
     return isText(command)
         and len(args) < 0x10000
         and all(0 <= a.kind < 0x100000000 for a in args)
         and len(prepareBody(command, kinds(args))) + 4 <= mostSize
         and len(bindBody(raws(args), data(args))) + 4 <= mostSize
 
-fn isText(s: Bytes) -> bool:
+fn isText(s: bytes) -> bool:
     return all(c != 0 for c in s)
 
-# The command goes without a name, so that the next one takes its place.
-fn prepareBody(command: Bytes, kinds: List[int]) -> Bytes:
-    return [0] + text(command) + binary.asBig(len(kinds), 2) + numbers(kinds, 4, 0)
+fn prepareBody(command: bytes, kinds: List[int]) -> bytes:
+    return [0] + text(command) + binary.toBig(len(kinds), 2) + numbers(kinds, 4, 0)
 
-# The parts of a message
-
-# A text ends with a zero.
-fn text(s: Bytes) -> Bytes:
+fn text(s: bytes) -> bytes:
     return s + [0]
 
-# All numbers from the one at k on, in width bytes each.
-fn numbers(xs: List[int], width: int, k: int) -> Bytes:
+fn numbers(xs: List[int], width: int, k: int) -> bytes:
     decreases len(xs) - k
     if k < 0 or k >= len(xs) or width < 0:
         return ""
-    return binary.asBig(xs[k], width) + numbers(xs, width, k + 1)
+    return binary.toBig(xs[k], width) + numbers(xs, width, k + 1)
 
-# The two zeros at its end ask for all columns as texts.
-fn bindBody(raws: List[int], cs: List[Cell]) -> Bytes:
+fn bindBody(raws: List[int], cs: List[Cell]) -> bytes:
     return [0, 0]
-        + binary.asBig(len(raws), 2)
+        + binary.toBig(len(raws), 2)
         + numbers(raws, 2, 0)
-        + binary.asBig(len(cs), 2)
+        + binary.toBig(len(cs), 2)
         + cells(cs, 0)
         + [0, 0]
 
-fn cells(cs: List[Cell], k: int) -> Bytes:
+fn cells(cs: List[Cell], k: int) -> bytes:
     decreases len(cs) - k
     if k < 0 or k >= len(cs):
         return ""
     return cell(cs[k]) + cells(cs, k + 1)
 
-fn cell(c: Cell) -> Bytes:
-    return binary.asBig(nothing, 4) if c is None else binary.asBig(len(c.value), 4) + c.value
+fn cell(c: Cell) -> bytes:
+    return binary.toBig(nullSize, 4) if c is None else binary.toBig(len(c.value), 4) + c.value
 
-# What this side says
-
-fn asked(a: Ask) -> Bytes:
+fn asked(a: Ask) -> bytes:
     match a:
         case Secret(data):
             return message('p', data)
@@ -262,23 +238,19 @@ fn asked(a: Ask) -> Bytes:
         case NoCopy(why):
             return message('f', text(why))
 
-# Messages
+fn message(kind: int, body: bytes) -> bytes:
+    return [kind] + binary.toBig(len(body) + 4, 4) + body
 
-fn message(kind: int, body: Bytes) -> Bytes:
-    return [kind] + binary.asBig(len(body) + 4, 4) + body
-
-fn secret(data: Bytes) -> Option[Bytes]:
+fn secret(data: bytes) -> Option[bytes]:
     return Some(asked(Secret(data))) if len(data) + 4 <= mostSize else None
 
-# Ends a command that waits for data to copy.
-fn refuseCopy() -> Bytes:
+fn refuseCopy() -> bytes:
     return asked(NoCopy("this driver does not copy")) + asked(Sync)
 
-# Neither is ever taken for the other.
-pub law requestIsNoRefusal(command: Bytes, args: List[Arg]):
+pub law requestIsNoRefusal(command: bytes, args: List[Arg]):
     ensure request(command, args) != Some(refuseCopy())
 
-fn settingsAt(s: Bytes, at: int) -> Option[List[Setting]]:
+fn settingsAt(s: bytes, at: int) -> Option[List[Setting]]:
     decreases len(s) - at
     if at < 0 or at >= len(s):
         return None
@@ -290,48 +262,41 @@ fn settingsAt(s: Bytes, at: int) -> Option[List[Setting]]:
         return None
     return Some([Setting(s[at:middle], s[middle + 1:end])] + try settingsAt(s, end + 1))
 
-# None if the server could not take it.
-fn start(ss: List[Setting]) -> Option[Bytes]:
+fn start(ss: List[Setting]) -> Option[bytes]:
     if not all(s.name != "" and isText(s.name) and isText(s.value) for s in ss):
         return None
     if len(settings(ss, 0)) + 8 > mostStart:
         return None
     return Some(
-        binary.asBig(len(settings(ss, 0)) + 8, 4) + binary.asBig(version, 4) + settings(ss, 0)
+        binary.toBig(len(settings(ss, 0)) + 8, 4) + binary.toBig(version, 4) + settings(ss, 0)
     )
 
-# No name or value can add a setting of its own.
 pub law settingsStay(ss: List[Setting]):
     require start(ss) is Some
-    ensure binary.big(start(ss).value, 0, 4) == len(start(ss).value)
+    ensure binary.readBig(start(ss).value, 0, 4) == len(start(ss).value)
     ensure settingsAt(start(ss).value, 8) == Some(ss)
 
-fn settings(ss: List[Setting], k: int) -> Bytes:
+fn settings(ss: List[Setting], k: int) -> bytes:
     decreases len(ss) - k
     if k < 0 or k >= len(ss):
         return [0]
     return text(ss[k].name) + text(ss[k].value) + settings(ss, k + 1)
 
-# Says that no more commands come.
-fn goodbye() -> Bytes:
+fn goodbye() -> bytes:
     return "X\0\0\0\x04"
 
-# Asks whether the server knows TLS, before anything else.
-fn askTls() -> Bytes:
-    return binary.asBig(8, 4) + binary.asBig(80877103, 4)
+fn askTls() -> bytes:
+    return binary.toBig(8, 4) + binary.toBig(tlsVersion, 4)
 
-# What the server says
-
-# What a message says, or None if it makes no sense.
-fn reply(kind: int, s: Bytes) -> Option[Reply]:
+fn reply(kind: int, s: bytes) -> Option[Reply]:
     if kind == 'R':
         return signingIn(s)
     if kind == 'Z':
         return Some(Ready(s[0])) if len(s) == 1 else None
     if kind == 'T' and len(s) >= 2:
-        return Some(Columns(try columnsAt(s, 2, binary.big(s, 0, 2))))
+        return Some(Columns(try columnsAt(s, 2, binary.readBig(s, 0, 2))))
     if kind == 'D' and len(s) >= 2:
-        return Some(Row(try cellsAt(s, 2, binary.big(s, 0, 2))))
+        return Some(Row(try cellsAt(s, 2, binary.readBig(s, 0, 2))))
     if kind == 'C' and len(s) > 0 and zeroFrom(s, 0) == len(s) - 1:
         return Some(Complete(s[:len(s) - 1]))
     if kind == 'E':
@@ -346,10 +311,10 @@ fn reply(kind: int, s: Bytes) -> Option[Reply]:
         return Some(CopyOut)
     return Some(Aside) if kind in "12AcdKNS" else None
 
-fn signingIn(s: Bytes) -> Option[Reply]:
+fn signingIn(s: bytes) -> Option[Reply]:
     if len(s) < 4:
         return None
-    way = binary.big(s, 0, 4)
+    way = binary.readBig(s, 0, 4)
     if way == 0:
         return Some(Welcome)
     if way == 3:
@@ -360,17 +325,16 @@ fn signingIn(s: Bytes) -> Option[Reply]:
         return Some(Challenge(s[4:]))
     return Some(Verdict(s[4:])) if way == 12 else Some(WantsOther(way))
 
-# How a server writes what has parts.
-pub fn told(r: Reply) -> Option[Bytes]:
+pub fn told(r: Reply) -> Option[bytes]:
     match r:
         case WantsScram(ways):
-            return Some(message('R', binary.asBig(10, 4) + texts(ways, 0)))
+            return Some(message('R', binary.toBig(10, 4) + texts(ways, 0)))
         case Ready(state):
             return Some(message('Z', [state]))
         case Columns(cs):
-            return Some(message('T', binary.asBig(len(cs), 2) + columns(cs, 0)))
+            return Some(message('T', binary.toBig(len(cs), 2) + columns(cs, 0)))
         case Row(cs):
-            return Some(message('D', binary.asBig(len(cs), 2) + cells(cs, 0)))
+            return Some(message('D', binary.toBig(len(cs), 2) + cells(cs, 0)))
         case Complete(tag):
             return Some(message('C', text(tag)))
         case Failed(fs):
@@ -378,22 +342,20 @@ pub fn told(r: Reply) -> Option[Bytes]:
         case _:
             return None
 
-fn texts(ts: List[Bytes], k: int) -> Bytes:
+fn texts(ts: List[bytes], k: int) -> bytes:
     decreases len(ts) - k
     if k < 0 or k >= len(ts):
         return [0]
     return text(ts[k]) + texts(ts, k + 1)
 
-# After the name of a column stand its table, its place there, its type, two more
-# numbers about that, and whether it comes as a text.
-fn columns(cs: List[Column], k: int) -> Bytes:
+fn columns(cs: List[Column], k: int) -> bytes:
     decreases len(cs) - k
     if k < 0 or k >= len(cs):
         return ""
-    about = binary.asBig(0, 6) + binary.asBig(cs[k].kind, 4) + binary.asBig(0, 8)
+    about = binary.toBig(0, 6) + binary.toBig(cs[k].kind, 4) + binary.toBig(0, 8)
     return text(cs[k].name) + about + columns(cs, k + 1)
 
-fn fields(fs: List[Field], k: int) -> Bytes:
+fn fields(fs: List[Field], k: int) -> bytes:
     decreases len(fs) - k
     if k < 0 or k >= len(fs):
         return [0]
@@ -415,8 +377,7 @@ pub fn canTell(r: Reply) -> bool:
         case _:
             return true
 
-# What a server says is what is read, and it is read to its end and no further.
-pub law replyComesBack(r: Reply, rest: Bytes):
+pub law replyComesBack(r: Reply, rest: bytes):
     require canTell(r) and told(r) is Some and len(told(r).value) <= mostSize
     s = told(r).value + rest
     ensure found(s) == Message(s[0], len(told(r).value))
@@ -425,11 +386,10 @@ pub law replyComesBack(r: Reply, rest: Bytes):
 fn areCells(cs: List[Cell]) -> bool:
     return all(c is None or len(c.value) <= mostSize for c in cs)
 
-# The first field of a kind, or "".
-fn part(fs: List[Field], kind: int) -> Bytes:
+fn part(fs: List[Field], kind: int) -> bytes:
     return partFrom(fs, kind, 0)
 
-fn partFrom(fs: List[Field], kind: int, k: int) -> Bytes:
+fn partFrom(fs: List[Field], kind: int, k: int) -> bytes:
     decreases len(fs) - k
     if k < 0 or k >= len(fs):
         return ""

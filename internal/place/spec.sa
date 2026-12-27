@@ -1,38 +1,28 @@
-# Where a database is and how to get there, as an address says it:
-#
-#   postgres://ann:secret@db.example.com:5432/shop?sslmode=verify-full
+use std::net::url
 
-use std.net.url
-
-# safe says that all goes over TLS, with a certificate that is checked. roots is the
-# path of a file with the certificates that can stand for the server, or "" for those
-# of the system. name is what the server shows for this program in its lists.
 pub type Place(
-    host: Bytes,
+    host: bytes,
     port: int,
-    user: Bytes,
-    password: Bytes,
-    database: Bytes,
-    safe: bool,
-    roots: Bytes,
-    name: Bytes
+    user: bytes,
+    password: bytes,
+    database: bytes,
+    usesTls: bool,
+    trustedFile: bytes,
+    applicationName: bytes
 )
 
-# The failure is a text that says what is wrong with the address, and has nothing of
-# its password.
-fn read(address: Bytes) -> Result[Place, Bytes]:
+# That the text of a failure has nothing of the password cannot be said yet.
+fn read(address: bytes) -> Result[Place, bytes]:
     ensure result is Err or 0 <= result.value.port < 65536
-    # Only an address that says so in as many words does without TLS.
-    ensure result is Err or result.value.safe or asks(address, "sslmode", "disable")
+    ensure result is Err or result.value.usesTls or asks(address, "sslmode", "disable")
 
-fn asks(address: Bytes, name: Bytes, value: Bytes) -> bool:
+fn asks(address: bytes, name: bytes, value: bytes) -> bool:
     match url.parse(address):
         case Some(u):
-            return url.Field(name, value) in url.fields(u.query)
+            return url.Field(name, value) in url.parseQuery(u.query)
         case None:
             return false
 
-# What to dial.
-fn target(p: Place) -> Bytes:
-    require 0 <= p.port < 65536
-    return f"{p.host}:{p.port}"
+fn target(place: Place) -> bytes:
+    require 0 <= place.port < 65536
+    return f"{place.host}:{place.port}"

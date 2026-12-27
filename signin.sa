@@ -1,106 +1,125 @@
-use internal.place
-use internal.scram
-use internal.wire
-use std.crypto.hmac
-use std.crypto.rand
-use std.crypto.x509
-use std.database.sql.driver
-use std.encoding.base64
-use std.encoding.binary
-use std.errors
-use std.net
-use std.os
-use std.strconv
-use std.time
+use internal::place
+use internal::scram
+use internal::wire
+use std::crypto::hmac
+use std::crypto::x509
+use std::encoding::base64
+use std::encoding::binary
+use std::errors
+use std::fs
+use std::net
+use std::random
+use std::sql::driver
+use std::time
 
-const noWay = "08001"  # the code of SQL for a connection that does not come about
-const noEntry = "28000"  # and that for somebody who is not let in
+const cannotConnect = "08001"
+const notAuthorized = "28000"
 
-# What this side has said of the password: nothing yet, a text of its own that the server
-# has to use, or a proof, for which the server has to show another one.
-type Talk = Silent | Greeted(mine: Bytes) | Shown(signature: Bytes) | Settled
+type Talk = Silent | NonceSent(nonce: bytes) | ProofSent(signature: bytes) | Settled
 
-# Connects to a place and signs in there. All of it together may take limit.
-fn joined(p: place.Place, limit: time.Duration) -> Result[Conn, driver.Problem]:
-    require 0 <= p.port < 65536
-    ensure result.value.did == [] if result is Ok else driver.possible(result.why)
-    match net.dialWithin(place.target(p), limit):
+fn joined(target: place.Place, limit: time.Duration) -> Result[Conn, driver.Problem]:
+    require 0 <= target.port < 65536
+    ensure result.value.did == [] if result is Ok else result.why.isPossible()
+    ensure effects.connects() == 1
+    match net.connectWithin(place.target(target), limit):
         case Err(why):
             return Err(driver.Lost(why, None))
         case Ok(dialed):
             mut line = dialed
             line.setTimeout(limit)
-            if not p.safe:
-                return entered(line, p, limit)
-            safe = try secured(line, p)
-            return entered(safe, p, limit)
+            if not target.usesTls:
+                return entered(line, target, limit)
+            safe = try secured(line, target)
+            return entered(safe, target, limit)
 
 fn entered(
-    take line: net.Stream, p: place.Place, limit: time.Duration
+    move line: net.Stream, target: place.Place, limit: time.Duration
 ) -> Result[Conn, driver.Problem]:
-    ensure result.value.did == [] if result is Ok else driver.possible(result.why)
+    ensure result.value.did == [] if result is Ok else result.why.isPossible()
+    ensure effects.connects() == 0
     mut settings = [
-        wire.Setting("user", p.user.clone()),
-        wire.Setting("database", p.database.clone()),
+        wire.Setting("user", target.user.clone()),
+        wire.Setting("database", target.database.clone()),
         wire.Setting("client_encoding", "UTF8"),
         wire.Setting("DateStyle", "ISO"),
         wire.Setting("TimeZone", "UTC")
     ]
-    if p.name != "":
-        settings.push(wire.Setting("application_name", p.name.clone()))
-    mut c = Conn.over(line, limit)
+    if target.applicationName != "":
+        settings.push(wire.Setting("application_name", target.applicationName.clone()))
+    mut conn = Conn.over(line, limit)
     match wire.start(settings):
         case None:
             return Err(
-                driver.Rejected(noWay, "the user or the database has a name that no server takes")
+                driver.Rejected(
+                    cannotConnect, "the user or the database has a name that no server takes"
+                )
             )
         case Some(hello):
-            try c.put(hello)
-    try c.signIn(p.password, p.safe)
-    return Ok(c)
+            try conn.put(hello)
+    try conn.signIn(target.password, target.usesTls)
+    return Ok(conn)
 
-# Goes on with TLS if the server can.
-fn secured(take line: net.Conn, p: place.Place) -> Result[net.SecureConn, driver.Problem]:
-    ensure result is Ok or driver.possible(result.why)
-    trusted = try roots(p.roots)
-    match line.write(wire.askTls()):
-        case Ok:
-            pass
-        case Err(why):
-            return Err(driver.Lost(why, None))
-    # Not a byte more is read, because what comes before the keys could be from anybody.
-    mut said: Bytes = []
-    match line.read(mut said, 1):
-        case Ok(_):
-            pass
-        case Err(why):
-            return Err(driver.Lost(why, None))
-    if said == "N":
-        return Err(driver.Rejected(noWay, "the server has no TLS, which sslmode asks for"))
-    if said != "S":
-        return Err(driver.Lost(errors.Garbled, None))
-    match take net.securedWith(line, p.host, net.Terms([], trusted, None, None)):
+fn secured(
+    move line: net.Connection, target: place.Place
+) -> Result[net.TlsConnection, driver.Problem]:
+    ensure result is Ok or result.why.isPossible()
+    ensure effects.connects() == 0
+    ensure result is Ok implies result.value.to.isSecure and result.value.to.host == target.host
+    trusted = try roots(target.trustedFile)
+    try askForTls(line)
+    match move line.startTlsWith(target.host, net.ClientTls([], trusted, None, None)):
         case Ok(safe):
             return Ok(safe)
         case Err(why):
             return Err(driver.Lost(why, None))
 
-# The certificates in a file, or None without one.
-fn roots(path: Bytes) -> Result[Option[List[x509.Cert]], driver.Problem]:
-    ensure result is Ok or driver.possible(result.why)
+fn roots(path: bytes) -> Result[Option[List[x509.Certificate]], driver.Problem]:
+    ensure result is Ok or result.why.isPossible()
+    ensure effects.connects() == 0
     if path == "":
         return Ok(None)
-    match os.read(path):
+    content = fs.read(path)
+    proof:
+        effects.onlyFiled(effects)
+        effects.aboutFiled(effects.steps())
+    match content:
         case Ok(data):
-            certs = x509.readAll(data)
+            certs = x509.decodeAll(data)
             if len(certs) == 0:
-                return Err(driver.Rejected(noWay, f"{path} has no certificate"))
+                return Err(driver.Rejected(cannotConnect, f"{path} has no certificate"))
             return Ok(Some(certs))
         case Err(why):
-            return Err(driver.Rejected(noWay, f"{path}: {errors.text(why)}"))
+            return Err(driver.Rejected(cannotConnect, f"{path}: {why.text()}"))
 
-# What the server wants instead of what this driver can do.
-fn otherWay(way: int) -> Bytes:
+fn askForTls(line: net.Connection) -> Result[Void, driver.Problem]:
+    ensure result is Ok or result.why.isPossible()
+    ensure effects.connects() == 0
+    ensure effects.sent() == [wire.askTls()] and len(effects.received()) <= 1
+    match line.write(wire.askTls()):
+        case Ok:
+            pass
+        case Err(why):
+            return Err(driver.Lost(why, None))
+    proof:
+        asked = effects
+    mut said: bytes = []
+    came = line.read(mut said, 1)
+    proof:
+        effects.joinedBytes(asked, effects[len(asked):])
+        effects.joinedSent(asked, effects[len(asked):])
+        effects.joined(asked, effects[len(asked):])
+    match came:
+        case Ok(_):
+            pass
+        case Err(why):
+            return Err(driver.Lost(why, None))
+    if said == "S":
+        return Ok
+    if said == "N":
+        return Err(driver.Rejected(cannotConnect, "the server has no TLS, which sslmode asks for"))
+    return Err(driver.Lost(errors.Malformed, None))
+
+fn otherWay(way: int) -> bytes:
     if way == 5:
         return "MD5"
     if way == 7 or way == 8:

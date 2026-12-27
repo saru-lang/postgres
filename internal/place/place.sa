@@ -1,56 +1,55 @@
-use std.net.url
-use std.strings
+use std::net::url
 
-pub impl read(address: Bytes) -> Result[Place, Bytes]:
+pub impl read(address: bytes) -> Result[Place, bytes]:
     match url.parse(address):
         case None:
             return Err("the address is none that begins with postgres://")
-        case Some(u):
-            if u.scheme != "postgres" and u.scheme != "postgresql":
+        case Some(parts):
+            if parts.scheme != "postgres" and parts.scheme != "postgresql":
                 return Err("the address is none that begins with postgres://")
-            port = u.port.value if u.port is Some else 5432
+            port = parts.port.value if parts.port is Some else 5432
             if port < 0 or port > 65535:
                 return Err("the address has a port that does not exist")
-            mut user = url.decode(u.user, false)
-            mut password: Bytes = []
-            match strings.cut(u.user, ":"):
-                case Some(parts):
-                    user = url.decode(parts.before, false)
-                    password = url.decode(parts.after, false)
+            mut user = url.decode(parts.user, false)
+            mut password: bytes = []
+            match parts.user.cut(":"):
+                case Some(login):
+                    user = url.decode(login.before, false)
+                    password = url.decode(login.after, false)
                 case None:
                     pass
             if user == "":
                 return Err("the address names no user")
-            mut database = url.decode(strings.trimPrefix(u.path, "/"), false)
+            mut database = url.decode(parts.path.trimPrefix("/"), false)
             if database == "":
                 database = user.clone()
-            mut p = Place(u.host.clone(), port, user, password, database, true, [], [])
-            fields = url.fields(u.query)
-            for f in fields:
-                invariant p.port == port and (p.safe or url.Field("sslmode", "disable") in fields)
-                wrong = change(mut p, f)
+            mut place = Place(parts.host.clone(), port, user, password, database, true, [], [])
+            fields = url.parseQuery(parts.query)
+            for field in fields:
+                invariant place.port == port
+                    and (place.usesTls or url.Field("sslmode", "disable") in fields)
+                wrong = change(mut place, field)
                 if wrong != "":
                     return Err(wrong)
-            return Ok(p)
+            return Ok(place)
 
-# Does what a field of the address asks for. The result says what is wrong, or "".
-fn change(mut p: Place, f: url.Field) -> Bytes:
-    ensure p.port == old(p).port
-    ensure p.safe or not old(p).safe or f == url.Field("sslmode", "disable")
-    if f.name == "sslmode":
-        if f.value == "disable":
-            p.safe = false
+fn change(mut place: Place, field: url.Field) -> bytes:
+    ensure place.port == old(place).port
+    ensure place.usesTls or not old(place).usesTls or field == url.Field("sslmode", "disable")
+    if field.name == "sslmode":
+        if field.value == "disable":
+            place.usesTls = false
             return ""
-        if f.value == "require" or f.value == "verify-full":
-            p.safe = true
+        if field.value == "require" or field.value == "verify-full":
+            place.usesTls = true
             return ""
-        return f"sslmode is {f.value}, and not disable, require or verify-full"
-    if f.name == "sslrootcert":
-        p.roots = f.value.clone()
+        return f"sslmode is {field.value}, and not disable, require or verify-full"
+    if field.name == "sslrootcert":
+        place.trustedFile = field.value.clone()
         return ""
-    if f.name == "application_name":
-        p.name = f.value.clone()
+    if field.name == "application_name":
+        place.applicationName = field.value.clone()
         return ""
-    return f"the address has {f.name}, which this driver does not know"
+    return f"the address has {field.name}, which this driver does not know"
 
-pub impl target(p: Place) -> Bytes
+pub impl target(place: Place) -> bytes
