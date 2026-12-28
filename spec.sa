@@ -35,22 +35,64 @@ type Conn(ghost did: List[driver.Step]) implements driver.Connection:
     fn begin(mut self, level: driver.Level, readOnly: bool) -> Result[Void, driver.Problem]:
         ensure asksOnce(effects, beginning(level, readOnly), [], result is Ok)
 
-    # It fails with 25P02 if the transaction had failed before, because the server then undoes it.
+    # What cannot be promised yet, because only the tag of the server's answer tells it: it fails
+    # with 25P02 if the transaction had failed before, because the server then undoes it.
     fn commit(mut self) -> Result[Void, driver.Problem]:
         ensure asksOnce(effects, "COMMIT", [], result is Ok)
 
     fn rollback(mut self) -> Result[Void, driver.Problem]:
         ensure asksOnce(effects, "ROLLBACK", [], result is Ok)
 
-    # That it is false while a transaction is open, or if too much is left to read, is only tested.
+    # What cannot be promised yet, because only the server's answers tell it: it is false while a
+    # transaction is open that a command such as "BEGIN" has begun, and if too much is left to read.
     fn reset(mut self) -> bool:
         ensure asksNothing(effects)
+        ensure result implies not hasLost(self.did) and not isOpen(self.did)
 
+    # What cannot be promised yet, because the bytes may have come before: it is false if the server
+    # has said that it ends the connection.
     fn isAlive(mut self) -> bool:
         ensure asksNothing(effects)
+        ensure result implies not hasLost(self.did) and not effects.hasLost()
 
     fn close(mut self):
         ensure effects.sent() == [] or effects.sent() == [wire.goodbye()]
+
+fn hasLost(did: List[driver.Step]) -> bool:
+    return any(isLost(step) for step in did)
+
+fn isLost(step: driver.Step) -> bool:
+    match step:
+        case driver.Queried(_, _, Err(driver.Lost(_, _))):
+            return true
+        case driver.Stepped(_, Err(driver.Lost(_, _))):
+            return true
+        case driver.Finished(Err(driver.Lost(_, _))):
+            return true
+        case driver.Executed(_, _, Err(driver.Lost(_, _))):
+            return true
+        case driver.Began(_, _, Err(driver.Lost(_, _))):
+            return true
+        case driver.Committed(Err(driver.Lost(_, _))):
+            return true
+        case driver.RolledBack(Err(driver.Lost(_, _))):
+            return true
+        case _:
+            return false
+
+fn isOpen(did: List[driver.Step]) -> bool:
+    decreases len(did)
+    if len(did) == 0:
+        return false
+    match did[len(did) - 1]:
+        case driver.Began(_, _, went):
+            return went is Ok
+        case driver.Committed(_):
+            return false
+        case driver.RolledBack(_):
+            return false
+        case _:
+            return isOpen(did[:len(did) - 1])
 
 fn asksOnce(
     effects: List[effects.Effect], command: bytes, args: List[driver.Value], must: bool
@@ -66,6 +108,12 @@ fn commandsIn(sent: List[bytes]) -> List[bytes]:
         return []
     last = sent[len(sent) - 1]
     return commandsIn(sent[:len(sent) - 1]) + ([] if last == wire.refuseCopy() else [last])
+
+law aCommandWithAZeroIsNeverSent(
+    did: List[effects.Effect], command: bytes, args: List[driver.Value], isDone: bool
+):
+    require 0 in command and asksOnce(did, command, args, isDone)
+    ensure commandsIn(did.sent()) == [] and not isDone
 
 fn isRequest(s: bytes, command: bytes, args: List[driver.Value]) -> bool:
     return wire.request(command, values.allSent(args)) == Some(s)

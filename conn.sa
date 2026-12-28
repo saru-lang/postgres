@@ -16,88 +16,128 @@ const mostWorthReading = 1048576
 const unlimited = 0x4000000000000000
 
 pub impl Conn:
-    line: net.Stream
-    limit: time.Duration
-    received: bytes
-    used: int
-    stage: Stage
-    status: int
-    kinds: List[int]
-    tag: bytes
-    lastSize: int
-    refused: Option[driver.Notice]
+    link: Link
+    lost: bool
+    open: bool
     ghost did: List[driver.Step]
 
     represents Conn(self.did)
-    invariant 0 <= self.used <= len(self.received) and 0 <= self.lastSize <= wire.mostSize + 1
+    invariant hasLost(self.did) implies self.lost
+    invariant isOpen(self.did) implies self.open
 
     pub impl connect(address: bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
         match place.read(address):
             case Ok(target):
-                return joined(target, limit)
+                link = try joined(target, limit)
+                return Ok(Conn(link, false, false, []))
             case Err(wrong):
                 return Err(driver.Rejected(cannotConnect, wrong))
 
     pub impl query(
         mut self, command: string, args: List[driver.Value]
     ) -> Result[List[bytes], driver.Problem]:
-        names = self.ask(command, args)
-        self.note(names)
-        proof:
-            self.did = self.did + [driver.Queried(command, args, names)]
+        names = self.link.ask(command, args)
+        self.link.note(names)
+        self.adds(driver.Queried(command, args, names), isLoss(names), self.open)
         return names
 
     pub impl next(mut self, mut row: List[driver.Value]) -> Result[bool, driver.Problem]:
         row.clear()
-        there = self.nextRow(mut row)
-        self.note(there)
-        proof:
-            self.did = self.did + [driver.Stepped(row, there)]
+        there = self.link.nextRow(mut row)
+        self.link.note(there)
+        self.adds(driver.Stepped(row, there), isLoss(there), self.open)
         return there
 
     pub impl finish(mut self) -> Result[Void, driver.Problem]:
-        went = self.finished()
-        self.note(went)
-        proof:
-            self.did = self.did + [driver.Finished(went)]
+        went = self.link.finished()
+        self.link.note(went)
+        self.adds(driver.Finished(went), isLoss(went), self.open)
         return went
 
     pub impl exec(
         mut self, command: string, args: List[driver.Value]
     ) -> Result[driver.Changes, driver.Problem]:
-        done = self.changed(command, args)
-        self.note(done)
-        proof:
-            self.did = self.did + [driver.Executed(command, args, done)]
+        done = self.link.changed(command, args)
+        self.link.note(done)
+        self.adds(driver.Executed(command, args, done), isLoss(done), self.open)
         return done
 
     pub impl begin(mut self, level: driver.Level, readOnly: bool) -> Result[Void, driver.Problem]:
-        went = self.runExpecting(beginning(level, readOnly), "BEGIN")
-        self.note(went)
-        proof:
-            self.did = self.did + [driver.Began(level, readOnly, went)]
+        went = self.link.runExpecting(beginning(level, readOnly), "BEGIN")
+        self.link.note(went)
+        self.adds(driver.Began(level, readOnly, went), isLoss(went), went is Ok)
         return went
 
     pub impl commit(mut self) -> Result[Void, driver.Problem]:
-        went = self.runExpecting("COMMIT", "COMMIT")
-        self.note(went)
-        proof:
-            self.did = self.did + [driver.Committed(went)]
+        went = self.link.runExpecting("COMMIT", "COMMIT")
+        self.link.note(went)
+        self.adds(driver.Committed(went), isLoss(went), false)
         return went
 
     pub impl rollback(mut self) -> Result[Void, driver.Problem]:
-        went = self.runExpecting("ROLLBACK", "ROLLBACK")
-        self.note(went)
-        proof:
-            self.did = self.did + [driver.RolledBack(went)]
+        went = self.link.runExpecting("ROLLBACK", "ROLLBACK")
+        self.link.note(went)
+        self.adds(driver.RolledBack(went), isLoss(went), false)
         return went
 
     pub impl reset(mut self) -> bool:
+        if self.lost or self.open:
+            return false
+        return self.link.reset()
+
+    pub impl isAlive(mut self) -> bool:
+        if self.lost:
+            return false
+        return self.link.isAlive()
+
+    pub impl close(mut self):
+        self.link.close()
+
+    fn adds(mut self, ghost step: driver.Step, lost: bool, open: bool):
+        require isLost(step) implies lost
+        require isOpen(self.did + [step]) implies open
+        ensure self.did == old(self).did + [step] and effects == []
+        self.lost = self.lost or lost
+        self.open = open
+        proof:
+            joinedLost(self.did, step)
+            self.did = self.did + [step]
+
+fn isLoss[T](outcome: Result[T, driver.Problem]) -> bool:
+    ensure result == (outcome is Err and outcome.why is driver.Lost)
+    match outcome:
+        case Err(driver.Lost(_, _)):
+            return true
+        case _:
+            return false
+
+lemma joinedLost(did: List[driver.Step], step: driver.Step):
+    ensure hasLost(did + [step]) == (hasLost(did) or isLost(step))
+    pass
+
+type Link(
+    line: net.Stream,
+    limit: time.Duration,
+    received: bytes,
+    used: int,
+    stage: Stage,
+    status: int,
+    kinds: List[int],
+    tag: bytes,
+    lastSize: int,
+    refused: Option[driver.Notice]
+):
+    invariant 0 <= self.used <= len(self.received) and 0 <= self.lastSize <= wire.mostSize + 1
+
+    fn reset(mut self) -> bool:
+        ensure asksNothing(effects)
         self.line.setTimeout(self.limit)
         settled = self.settle(mostWorthReading)
         return settled is Ok and self.status == wire.idle
 
-    pub impl isAlive(mut self) -> bool:
+    fn isAlive(mut self) -> bool:
+        ensure asksNothing(effects)
+        ensure result implies not effects.hasLost()
         if self.stage is not Idle:
             return false
         self.tidy()
@@ -111,7 +151,8 @@ pub impl Conn:
             self.stage = Gone
         return open and quiet
 
-    pub impl close(mut self):
+    fn close(mut self):
+        ensure effects.sent() == [] or effects.sent() == [wire.goodbye()]
         if self.stage is not Gone:
             self.line.setTimeout(self.limit)
             _ = self.line.write(wire.goodbye())
@@ -119,11 +160,9 @@ pub impl Conn:
             self.stage = Gone
 
     fn isQuiet(mut self) -> bool:
-        ensure self.did == old(self).did and effects == []
+        ensure effects == []
         while true:
-            invariant self.did == old(self).did
-                and 0 <= self.used <= len(self.received)
-                and effects == []
+            invariant 0 <= self.used <= len(self.received) and effects == []
             invariant 0 <= self.lastSize <= wire.mostSize + 1
             decreases len(self.received) - self.used
             match wire.found(self.received[self.used:]):
@@ -138,14 +177,13 @@ pub impl Conn:
                 case wire.Bad:
                     return false
 
-    fn over(move line: net.Stream, limit: time.Duration) -> Conn:
-        ensure result.did == []
-        return Conn(line, limit, [], 0, Answering, 0, [], [], 0, None, [])
+    fn over(move line: net.Stream, limit: time.Duration) -> Link:
+        return Link(line, limit, [], 0, Answering, 0, [], [], 0, None)
 
     fn ask(
         mut self, command: string, args: List[driver.Value]
     ) -> Result[List[bytes], driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksOnce(effects, command, args, result is Ok)
         try self.start(command, args)
         proof:
@@ -158,7 +196,7 @@ pub impl Conn:
             case Ok(wire.Columns(columns)):
                 mut names: List[bytes] = []
                 for column in columns:
-                    invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+                    invariant 0 <= self.used <= len(self.received)
                     invariant 0 <= self.lastSize <= wire.mostSize + 1
                     names.push(column.name.clone())
                     self.kinds.push(column.kind)
@@ -180,7 +218,7 @@ pub impl Conn:
                 return Err(why)
 
     fn nextRow(mut self, mut row: List[driver.Value]) -> Result[bool, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksNothing(effects)
         match self.stage:
             case Idle:
@@ -205,7 +243,7 @@ pub impl Conn:
                 return Err(why)
 
     fn finished(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksNothing(effects)
         match self.stage:
             case Idle:
@@ -234,7 +272,7 @@ pub impl Conn:
     fn changed(
         mut self, command: string, args: List[driver.Value]
     ) -> Result[driver.Changes, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksOnce(effects, command, args, result is Ok)
         try self.start(command, args)
         proof:
@@ -249,7 +287,7 @@ pub impl Conn:
                 return Err(why)
 
     fn runExpecting(mut self, command: string, expectedTag: bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksOnce(effects, command, [], result is Ok)
         _ = try self.changed(command, [])
         if self.tag != expectedTag:
@@ -259,7 +297,7 @@ pub impl Conn:
         return Ok
 
     fn start(mut self, command: string, args: List[driver.Value]) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksOnce(effects, command, args, result is Ok)
         self.line.setTimeout(self.limit)
         settled = self.settle(unlimited)
@@ -281,7 +319,7 @@ pub impl Conn:
                 return done
 
     fn settle(mut self, most: int) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksNothing(effects)
         match self.stage:
             case Idle:
@@ -301,13 +339,13 @@ pub impl Conn:
         mut self, wantsRow: bool, most: int, move known: Option[driver.Problem]
     ) -> Result[Option[List[wire.Cell]], driver.Problem]:
         require known is None or known.value.isPossible()
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure result is Ok implies known is None
         ensure asksNothing(effects)
         mut wrong = known
         mut left = most
         while true:
-            invariant self.did == old(self).did and (wrong is None or wrong.value.isPossible())
+            invariant wrong is None or wrong.value.isPossible()
             invariant 0 <= self.used <= len(self.received)
                 and 0 <= self.lastSize <= wire.mostSize + 1
             invariant known is None or wrong is Some
@@ -371,11 +409,11 @@ pub impl Conn:
         return refusal(fields)
 
     fn signIn(mut self, password: bytes, safe: bool) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         mut talk = Silent
         while true:
-            invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+            invariant 0 <= self.used <= len(self.received)
             invariant 0 <= self.lastSize <= wire.mostSize + 1
             invariant effects.connectCount() == 0
             reply = try self.hear()
@@ -402,7 +440,7 @@ pub impl Conn:
     fn shown(
         mut self, asked: wire.Reply, talk: Talk, password: bytes, safe: bool
     ) -> Result[Talk, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         match asked:
             case wire.WantsPassword:
@@ -475,7 +513,7 @@ pub impl Conn:
                 return Err(driver.Lost(errors.Malformed, None))
 
     fn sendSecret(mut self, data: bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         match wire.secret(data):
             case Some(message):
@@ -484,11 +522,11 @@ pub impl Conn:
                 return Err(driver.Rejected(notAuthorized, "the password is too long"))
 
     fn hear(mut self) -> Result[wire.Reply, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         ensure asksNothing(effects)
         while true:
-            invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
+            invariant 0 <= self.used <= len(self.received)
             invariant 0 <= self.lastSize <= wire.mostSize + 1
             invariant asksNothing(effects) and effects.connectCount() == 0
             match wire.found(self.received[self.used:]):
@@ -514,7 +552,7 @@ pub impl Conn:
                     try more
 
     fn more(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         ensure asksNothing(effects)
         self.tidy()
@@ -528,13 +566,13 @@ pub impl Conn:
                 return Err(driver.Lost(why, None))
 
     fn tidy(mut self):
-        ensure self.did == old(self).did and effects == []
+        ensure effects == []
         if self.used > 0:
             self.received = self.received[self.used:].clone()
             self.used = 0
 
     fn put(mut self, data: bytes) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure effects.connectCount() == 0
         ensure effects.sent() == [data]
         match self.line.write(data):
@@ -544,14 +582,13 @@ pub impl Conn:
                 return Err(driver.Lost(why, None))
 
     fn refuse(mut self) -> Result[Void, driver.Problem]:
-        ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
+        ensure result is Ok or result.why.isPossible()
         ensure asksNothing(effects)
         proof:
             assert commandsIn([wire.refuseCopy()]) == []
         return self.put(wire.refuseCopy())
 
     fn note[T](mut self, outcome: Result[T, driver.Problem]):
-        ensure self.did == old(self).did
         match outcome:
             case Err(driver.Lost(_, _)):
                 self.stage = Gone
@@ -618,6 +655,14 @@ fn refusal(fields: List[wire.Field]) -> driver.Problem:
     return driver.Rejected(wire.part(fields, wire.code), wire.part(fields, wire.explanation))
 
 type Stage = Idle | Answering | Gone
+
+proof aCommandWithAZeroIsNeverSent(
+    did: List[effects.Effect], command: bytes, args: List[driver.Value], isDone: bool
+):
+    wire.aZeroIsInNoCommand(command, values.allSent(args))
+    asked = commandsIn(did.sent())
+    if len(asked) > 0:
+        assert isRequest(asked[0], command, args)
 
 impl beginning(level: driver.Level, readOnly: bool) -> string:
     kind: view string = " READ ONLY" if readOnly else " READ WRITE"

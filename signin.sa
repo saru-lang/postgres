@@ -18,9 +18,9 @@ const notAuthorized = "28000"
 
 type Talk = Silent | NonceSent(nonce: bytes) | ProofSent(signature: bytes) | Settled
 
-fn joined(target: place.Place, limit: time.Duration) -> Result[Conn, driver.Problem]:
+fn joined(target: place.Place, limit: time.Duration) -> Result[Link, driver.Problem]:
     require 0 <= target.port < 65536
-    ensure result.value.did == [] if result is Ok else result.why.isPossible()
+    ensure result is Ok or result.why.isPossible()
     ensure effects.connectCount() == 1
     match net.connectWithin(place.target(target), limit):
         case Err(why):
@@ -35,8 +35,8 @@ fn joined(target: place.Place, limit: time.Duration) -> Result[Conn, driver.Prob
 
 fn entered(
     move line: net.Stream, target: place.Place, limit: time.Duration
-) -> Result[Conn, driver.Problem]:
-    ensure result.value.did == [] if result is Ok else result.why.isPossible()
+) -> Result[Link, driver.Problem]:
+    ensure result is Ok or result.why.isPossible()
     ensure effects.connectCount() == 0
     mut settings = [
         wire.Setting("user", target.user.clone()),
@@ -47,7 +47,7 @@ fn entered(
     ]
     if target.applicationName != "":
         settings.push(wire.Setting("application_name", target.applicationName.clone()))
-    mut conn = Conn.over(line, limit)
+    mut conn = Link.over(line, limit)
     match wire.start(settings):
         case None:
             return Err(

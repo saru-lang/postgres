@@ -9,6 +9,8 @@ const row: bytes = "1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0
 
 const end: bytes = "C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I"
 
+const farewell: bytes = "E\0\0\0\x1cSFATAL\0C57P01\0Mthe end\0\0"
+
 const breakOff: bytes = "break off"
 
 fn aServerIsToldOfTheEnd():
@@ -27,6 +29,9 @@ fn answers(says: List[bytes], settings: bytes, wanted: test.Ended) -> bytes:
     return server.wait()
 
 fn pretend(listener: net.Listener, says: List[bytes]) -> bytes:
+    return heardBy(listener, says)
+
+fn heardBy(listener: net.Listener, says: List[bytes]) -> bytes:
     mut heard: bytes = ""
     match move listener.accept():
         case Ok(accepted):
@@ -44,6 +49,22 @@ fn pretend(listener: net.Listener, says: List[bytes]) -> bytes:
                     return heard
         case Err(_):
             return heard
+
+fn aConnectionThatEndedWhileNobodyUsedItIsNotGivenOut():
+    listener = net.listen("127.0.0.1:0")
+    if listener is Err:
+        test.check(false, listener.why.text())
+    place = listener.value.address().text()
+    server = spawn pretendTwice(listener.value)
+    at: bytes = f"postgres://ann:secret@{place}/shop?sslmode=disable"
+    done = test.run([at], "select 'x'\nselect 'x'\n", program = "examples/script")
+    test.equal(done, test.Ended("x\nx\n", "", 0))
+    test.equal(server.wait(), 2)
+
+fn pretendTwice(listener: net.Listener) -> int:
+    first = heardBy(listener, [welcome, f"{row}{end}{farewell}", breakOff])
+    second = heardBy(listener, [welcome, f"{row}{end}"])
+    return (1 if first.contains("select 'x'") else 0) + (1 if second.contains("select 'x'") else 0)
 
 fn whatBreaksOffHasGivenNothing():
     _ = answers([welcome, row, breakOff], "sslmode=disable", lost("it ended too early"))

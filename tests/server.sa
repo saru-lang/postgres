@@ -5,6 +5,10 @@ use std::test
 
 const query: bytes = "examples/query"
 
+const who = "select pg_backend_pid()"
+
+const one = "insert into together values (1)"
+
 fn valuesComeAsTheServerHasThem():
     asks(
         "select $1, 1 + 1, null::text, true, 0.5::float8, 12.50",
@@ -28,6 +32,40 @@ fn queried(at: bytes, command: bytes, args: List[bytes]) -> test.Ended:
 
 fn address(who: bytes, settings: bytes) -> bytes:
     return f"postgres://{who}@{needed("POSTGRES")}/shop?{settings}"
+
+fn aConnectionGoesOnAfterWhatIsRefusedOrReadInPart():
+    done = ran([], f"{who}\nselect 1 / 0\n{who}\nselect n from generate_series(1, 1000) n\n{who}\n")
+    lines = done.output.split("\n")
+    test.check(len(lines) == 104, done.output)
+    test.equal(lines[1], lines[0], "after a refusal")
+    test.equal(lines[102], lines[0], "after a part of the rows")
+    test.equal(done.errors, "22012: division by zero\n")
+
+fn ran(options: List[bytes], commands: bytes) -> test.Ended:
+    mut args = options.clone()
+    args.push(address("ann:secret", "sslmode=disable"))
+    return test.run(args, commands, program = "examples/script")
+
+fn anAnswerThatComesTooLateIsNobodys():
+    done = ran(["--limit=500ms"], f"{who}\nselect 'late' from pg_sleep(1)\n{who}\nselect 7\n")
+    lines = done.output.split("\n")
+    test.check(len(lines) == 4, done.output)
+    test.check(lines[1] != lines[0], "the connection was not given up")
+    test.equal(lines[2], "7")
+    test.equal(done.errors, "the connection is lost: it took too long\n")
+
+fn aTransactionThatFailedKeepsNothing():
+    asks("drop table if exists together", [], "")
+    asks("create table together (n int)", [], "")
+    done = ran(["--together"], f"{one}\nselect 1 / 0\n{one}\n")
+    test.equal(
+        done.errors,
+        "22012: division by zero\n25P02: current transaction is aborted, commands ignored until end of transaction block\n25P02: the transaction had failed, so the server has undone it\n"
+    )
+    test.equal(done.status, 1)
+    asks("select count(*) from together", [], "0\n")
+    test.equal(ran(["--together"], f"{one}\n{one}\n"), test.Ended("", "", 0))
+    asks("select count(*) from together", [], "2\n")
 
 fn argumentsAreNoCommands():
     asks("drop table if exists victims", [], "")

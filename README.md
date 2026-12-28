@@ -7,6 +7,7 @@ The prover shows these for every input:
 - A command reaches the server with exactly the text that the program gave, whatever its arguments hold, and never twice.
 - Whatever bytes a server sends, reading a message from them ends and stays in range.
 - A message that is written is read back as the same.
+- A connection that failed, or that has a transaction open, serves nobody else.
 
 The proofs do not cover PostgreSQL. What the server makes of a message is [tested](tests/server.sa) with a real one, and what the driver makes of a server that breaks off or lies with [a false one](tests/pretended.sa).
 
@@ -64,6 +65,7 @@ Programs to begin from:
 | --- | --- |
 | [`examples/query`](examples/query/main.sa) | Runs a command with arguments and prints the rows, or what went wrong |
 | [`examples/pool`](examples/pool/main.sa) | Stores many files at once over four connections, with values of several types |
+| [`examples/script`](examples/script/main.sa) | Runs the commands on its standard input, one on each line, alone or `--together` in one transaction, with a `--limit` for each answer |
 | [`examples/transaction`](examples/transaction/main.sa) | Moves money from one account to another, whole or not at all, and tries again when another transaction is in its way. It needs a table `accounts (name text primary key, money bigint)` |
 
 ```sh
