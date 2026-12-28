@@ -13,7 +13,7 @@ type Conn(ghost did: List[driver.Step]) implements driver.Connection:
         return self.did
 
     fn connect(address: bytes, limit: time.Duration) -> Result[Conn, driver.Problem]:
-        ensure effects.connects() <= 1
+        ensure effects.connectCount() <= 1
         ensure place.read(address) is Err implies result is Err and effects == []
 
     fn query(

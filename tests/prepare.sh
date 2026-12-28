@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prepares a server for tests/live: its users, how each of them has to sign in, and TLS.
+# Prepares a server for the tests: its users, how each of them has to sign in, and TLS.
 #
 #   prepare.sh DATA CERTIFICATES [PSQL ARGUMENTS]
 #

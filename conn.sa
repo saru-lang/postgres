@@ -372,12 +372,12 @@ pub impl Conn:
 
     fn signIn(mut self, password: bytes, safe: bool) -> Result[Void, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         mut talk = Silent
         while true:
             invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
             invariant 0 <= self.lastSize <= wire.mostSize + 1
-            invariant effects.connects() == 0
+            invariant effects.connectCount() == 0
             reply = try self.hear()
             match reply:
                 case wire.Welcome:
@@ -403,7 +403,7 @@ pub impl Conn:
         mut self, asked: wire.Reply, talk: Talk, password: bytes, safe: bool
     ) -> Result[Talk, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         match asked:
             case wire.WantsPassword:
                 if not safe:
@@ -476,7 +476,7 @@ pub impl Conn:
 
     fn sendSecret(mut self, data: bytes) -> Result[Void, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         match wire.secret(data):
             case Some(message):
                 return self.put(message)
@@ -485,12 +485,12 @@ pub impl Conn:
 
     fn hear(mut self) -> Result[wire.Reply, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         ensure asksNothing(effects)
         while true:
             invariant self.did == old(self).did and 0 <= self.used <= len(self.received)
             invariant 0 <= self.lastSize <= wire.mostSize + 1
-            invariant asksNothing(effects) and effects.connects() == 0
+            invariant asksNothing(effects) and effects.connectCount() == 0
             match wire.found(self.received[self.used:]):
                 case wire.Bad:
                     return Err(driver.Lost(errors.Malformed, None))
@@ -515,7 +515,7 @@ pub impl Conn:
 
     fn more(mut self) -> Result[Void, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         ensure asksNothing(effects)
         self.tidy()
         came = self.line.read(mut self.received, readSize)
@@ -535,7 +535,7 @@ pub impl Conn:
 
     fn put(mut self, data: bytes) -> Result[Void, driver.Problem]:
         ensure self.did == old(self).did and (result is Ok or result.why.isPossible())
-        ensure effects.connects() == 0
+        ensure effects.connectCount() == 0
         ensure effects.sent() == [data]
         match self.line.write(data):
             case Ok:

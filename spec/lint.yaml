@@ -1,2 +1,4 @@
 packs: [project, testing, build, verification]
-tests: ["tests/live/*.sa"]
+waivers:
+  - rule: project/spec-folder
+    reason: spec.sa says what spec/features would, and the names of the tests say the rest

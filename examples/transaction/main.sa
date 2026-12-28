@@ -1,0 +1,72 @@
+use postgres
+use std::os
+use std::sql
+use std::sql::driver
+
+const usage = "usage: transaction ADDRESS FROM TO MONEY\n"
+
+const conflicts: List[bytes] = ["40001", "40P01"]
+
+const take = "update accounts set money = money - $2 where name = $1 and money >= $2"
+
+const give = "update accounts set money = money + $2 where name = $1"
+
+type Refusal = TooLittle | NoAccount(name: bytes) | Failed(why: driver.Problem)
+
+fn main(args: List[bytes]) -> int:
+    if len(args) != 4:
+        _ = os.stderr().write(usage)
+        return 2
+    money = int.parse(args[3])
+    if money is Err or money.value <= 0:
+        _ = os.stderr().write(usage)
+        return 2
+    db = sql.Pool[postgres.Conn].new(args[0])
+    for _ in range(20):
+        match transfer(db, args[1], args[2], money.value):
+            case Ok:
+                return 0
+            case Err(Failed(driver.Rejected(code, _))) if code in conflicts:
+                pass
+            case Err(why):
+                _ = os.stderr().write(f"{textOf(why, args[1])}\n")
+                return 1
+    _ = os.stderr().write("others change these accounts all the time\n")
+    return 1
+
+fn transfer(
+    db: sql.Pool[postgres.Conn], from: bytes, to: bytes, money: int
+) -> Result[Void, Refusal]:
+    mut session = try db.session() else why: Err(Failed(why))
+    try session.begin(driver.Serializable) else why: Err(Failed(why))
+    taken = try isChanged(mut session, take, from, money)
+    if not taken:
+        return Err(TooLittle)
+    given = try isChanged(mut session, give, to, money)
+    if not given:
+        return Err(NoAccount(to.clone()))
+    try session.commit() else why: Err(Failed(why))
+    return Ok
+
+fn isChanged(
+    mut session: sql.Session[postgres.Conn], command: string, name: bytes, money: int
+) -> Result[bool, Refusal]:
+    ensure session.open == old(session).open
+    args = [driver.Text(name.clone()), driver.Integer(money)]
+    done = try session.exec(command, args) else why: Err(Failed(why))
+    return Ok(done.rows == 1)
+
+fn textOf(why: Refusal, from: bytes) -> bytes:
+    match why:
+        case TooLittle:
+            return f"{from} has too little"
+        case NoAccount(name):
+            return f"{name} has no account"
+        case Failed(driver.PoolExhausted):
+            return "no connection is free"
+        case Failed(driver.Rejected(code, text)):
+            return f"{code}: {text}"
+        case Failed(driver.Lost(_, Some(said))):
+            return f"the server has ended the connection: {said.text}"
+        case Failed(driver.Lost(reason, None)):
+            return f"the connection is lost: {reason.text()}"

@@ -1,0 +1,75 @@
+use std::encoding::hex
+use std::net
+use std::test
+use std::time
+
+const welcome: bytes = "R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I"
+
+const row: bytes = "1\0\0\0\x042\0\0\0\x04T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0D\0\0\0\x0b\0\x01\0\0\0\x01x"
+
+const end: bytes = "C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I"
+
+const breakOff: bytes = "break off"
+
+fn aServerIsToldOfTheEnd():
+    heard = answers([welcome, f"{row}{end}"], "sslmode=disable", test.Ended("x\n", "", 0))
+    test.check(heard.endsWith("X\0\0\0\x04"), hex.encode(heard))
+
+fn answers(says: List[bytes], settings: bytes, wanted: test.Ended) -> bytes:
+    listener = net.listen("127.0.0.1:0")
+    if listener is Err:
+        test.check(false, listener.why.text())
+    place = listener.value.address().text()
+    server = spawn pretend(listener.value, says)
+    at: bytes = f"postgres://ann:secret@{place}/shop?{settings}"
+    done = test.run([at, "select 'x'"], program = "examples/query")
+    test.equal(done, wanted)
+    return server.wait()
+
+fn pretend(listener: net.Listener, says: List[bytes]) -> bytes:
+    mut heard: bytes = ""
+    match move listener.accept():
+        case Ok(accepted):
+            mut line = accepted
+            line.setTimeout(5 * time.second)
+            for say in says:
+                if say == breakOff:
+                    return heard
+                came = line.read(mut heard, 65536)
+                if came is Err or line.write(say) is Err:
+                    return heard
+            while true:
+                more = line.read(mut heard, 65536)
+                if more is Err or more.value == 0:
+                    return heard
+        case Err(_):
+            return heard
+
+fn whatBreaksOffHasGivenNothing():
+    _ = answers([welcome, row, breakOff], "sslmode=disable", lost("it ended too early"))
+
+fn lost(why: bytes) -> test.Ended:
+    return refused(f"the connection is lost: {why}")
+
+fn refused(why: bytes) -> test.Ended:
+    return test.Ended("", f"{why}\n", 1)
+
+fn nonsenseIsNoAnswer():
+    _ = answers(["R\0\0\0\x01"], "sslmode=disable", lost("what came is broken"))
+    _ = answers([welcome, "?\xff\xff\xff\xff"], "sslmode=disable", lost("what came is broken"))
+
+fn aServerWithoutTlsIsLeft():
+    heard = answers(["N"], "", refused("08001: the server has no TLS, which sslmode asks for"))
+    test.equal(hex.encode(heard), "0000000804d2162f")
+
+fn aServerHasToKnowThePasswordToo():
+    scram: bytes = "R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0"
+    unshown = refused("28000: the server has not shown that it knows the password")
+    heard = answers([scram, welcome], "sslmode=disable", unshown)
+    test.check(not heard.contains("secret"), "the password was said")
+
+fn thePasswordIsNotSaidToWhoAsksForIt():
+    plain: bytes = "R\0\0\0\x08\0\0\0\x03"
+    unsafe = refused("28000: the server wants the password itself, which goes over TLS only")
+    heard = answers([plain], "sslmode=disable", unsafe)
+    test.check(not heard.contains("secret"), "the password was said")
