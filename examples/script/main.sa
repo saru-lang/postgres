@@ -1,0 +1,112 @@
+use postgres
+use std::cli
+use std::encoding::hex
+use std::io
+use std::os
+use std::sql
+use std::sql::driver
+use std::time
+
+const most = 100
+
+const longest = 16_000_000
+
+type Options(limit: time.Duration, isTogether as "together": bool) implements cli.Coded
+
+fn main(args: List[bytes]) -> int:
+    usual = Options(30 * time.second, false)
+    match cli.parseAs(usual, args):
+        case Ok(Command(options, given)):
+            if len(given) != 1:
+                return failed("which address?")
+            mut from = os.stdin()
+            came = io.readAll(mut from, longest)
+            if came is Err:
+                return failed(came.why.text())
+            text = string.from(came.value.clone())
+            if text is None:
+                return failed("the commands are no text")
+            commands = [line.clone() for line in text.value.split("\n") if line != ""]
+            return runAll(given[0], options, commands)
+        case Ok(Help):
+            about = ["how long an answer may take", "run all in one transaction"]
+            return 0
+                if os.stdout().write(cli.help("script", usual, about, "ADDRESS < COMMANDS")) is Ok
+                else 1
+        case Err(why):
+            return failed(why.text())
+
+fn failed(why: bytes) -> int:
+    _ = os.stderr().write(f"{why}\n")
+    return 2
+
+fn runAll(address: bytes, options: Options, commands: List[string]) -> int:
+    limits = sql.Limits(1, options.limit, options.limit, time.minute, time.hour)
+    db = sql.Pool[postgres.Conn].new(address, limits)
+    if options.isTogether:
+        together = inOneTransaction(db, commands)
+        if together is Err:
+            _ = os.stderr().write(f"{textOf(together.why)}\n")
+        return 0 if together is Ok else 1
+    mut status = 0
+    for command in commands:
+        if not isDone(db.rows(command, most)):
+            status = 1
+    return status
+
+fn inOneTransaction(
+    db: sql.Pool[postgres.Conn], commands: List[string]
+) -> Result[Void, driver.Problem]:
+    mut session = try db.session()
+    try session.begin()
+    for command in commands:
+        invariant session.open
+        answer = session.rows(command, most)
+        _ = isDone(answer)
+    return session.commit()
+
+fn isDone(answer: Result[List[List[driver.Value]], driver.Problem]) -> bool:
+    match answer:
+        case Ok(rows):
+            for row in rows:
+                _ = os.stdout().write(f"{lineOf(row)}\n")
+            return true
+        case Err(why):
+            _ = os.stderr().write(f"{textOf(why)}\n")
+            return false
+
+fn lineOf(row: List[driver.Value]) -> bytes:
+    mut line: bytes = ""
+    for i, value in row:
+        if i > 0:
+            line.append(", ")
+        line.append(shown(value))
+    return line
+
+fn shown(value: driver.Value) -> bytes:
+    match value:
+        case driver.Null:
+            return "null"
+        case driver.Bool(isTrue):
+            return f"{isTrue}"
+        case driver.Integer(number):
+            return f"{number}"
+        case driver.Real(number):
+            return number.text()
+        case driver.Text(text):
+            return text.clone()
+        case driver.Blob(data):
+            return hex.encode(data)
+        case driver.Time(at):
+            return f"{at}"
+
+fn textOf(why: driver.Problem) -> bytes:
+    match why:
+        case driver.PoolExhausted:
+            return "no connection is free"
+        case driver.Rejected(code, text):
+            return f"{code}: {text}"
+        case driver.Lost(_, Some(said)):
+            return f"the server has ended the connection: {said.text}"
+        case driver.Lost(reason, None):
+            return f"the connection is lost: {reason.text()}"

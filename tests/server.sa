@@ -1,0 +1,203 @@
+use std::encoding::hex
+use std::fs
+use std::os
+use std::test
+
+const query: bytes = "examples/query"
+
+const who = "select pg_backend_pid()"
+
+const one = "insert into together values (1)"
+
+fn valuesComeAsTheServerHasThem():
+    asks(
+        "select $1, 1 + 1, null::text, true, 0.5::float8, 12.50",
+        ["it's"],
+        "it's, 2, null, true, 0.5, 12.50\n"
+    )
+    asks("select '\\x00ff'::bytea, 'nan'::float8, '{1,2}'::int[]", [], "00ff, NaN, {1,2}\n")
+    asks("select timestamptz '2026-12-26 10:30:00.123456+02'", [], "2026-12-26T08:30:00.123456Z\n")
+    asks("select 'infinity'::timestamptz, date '2026-12-26'", [], "infinity, 2026-12-26\n")
+    asks("select 1 where false", [], "")
+
+fn asks(command: bytes, args: List[bytes], wanted: bytes):
+    done = queried(address("ann:secret", "sslmode=disable"), command, args)
+    test.equal(done, test.Ended(wanted.clone(), "", 0), command)
+
+fn queried(at: bytes, command: bytes, args: List[bytes]) -> test.Ended:
+    mut given = [at.clone(), command.clone()]
+    for arg in args:
+        given.push(arg.clone())
+    return test.run(given, program = query)
+
+fn address(who: bytes, settings: bytes) -> bytes:
+    return f"postgres://{who}@{needed("POSTGRES")}/shop?{settings}"
+
+fn aConnectionGoesOnAfterWhatIsRefusedOrReadInPart():
+    done = ran([], f"{who}\nselect 1 / 0\n{who}\nselect n from generate_series(1, 1000) n\n{who}\n")
+    lines = done.output.split("\n")
+    test.check(len(lines) == 104, done.output)
+    test.equal(lines[1], lines[0], "after a refusal")
+    test.equal(lines[102], lines[0], "after a part of the rows")
+    test.equal(done.errors, "22012: division by zero\n")
+
+fn ran(options: List[bytes], commands: bytes) -> test.Ended:
+    mut args = options.clone()
+    args.push(address("ann:secret", "sslmode=disable"))
+    return test.run(args, commands, program = "examples/script")
+
+fn anAnswerThatComesTooLateIsNobodys():
+    done = ran(["--limit=500ms"], f"{who}\nselect 'late' from pg_sleep(1)\n{who}\nselect 7\n")
+    lines = done.output.split("\n")
+    test.check(len(lines) == 4, done.output)
+    test.check(lines[1] != lines[0], "the connection was not given up")
+    test.equal(lines[2], "7")
+    test.equal(done.errors, "the connection is lost: it took too long\n")
+
+fn aTransactionThatFailedKeepsNothing():
+    asks("drop table if exists together", [], "")
+    asks("create table together (n int)", [], "")
+    done = ran(["--together"], f"{one}\nselect 1 / 0\n{one}\n")
+    test.equal(
+        done.errors,
+        "22012: division by zero\n25P02: current transaction is aborted, commands ignored until end of transaction block\n25P02: the transaction had failed, so the server has undone it\n"
+    )
+    test.equal(done.status, 1)
+    asks("select count(*) from together", [], "0\n")
+    test.equal(ran(["--together"], f"{one}\n{one}\n"), test.Ended("", "", 0))
+    asks("select count(*) from together", [], "2\n")
+
+fn argumentsAreNoCommands():
+    asks("drop table if exists victims", [], "")
+    asks("create table victims (name text)", [], "")
+    asks("insert into victims values ($1)", ["x'); drop table victims; --"], "")
+    asks(
+        "select name from victims where name <> $1",
+        ["' or true --"],
+        "x'); drop table victims; --\n"
+    )
+
+fn aLongAnswerIsReadInPart():
+    done = queried(
+        address("ann:secret", "sslmode=disable"), "select n from generate_series(1, 1000000) n", []
+    )
+    test.equal(done.status, 0)
+    test.check(done.output.startsWith("1\n2\n"), done.output)
+    test.check(done.output.endsWith("\n99\n100\n"), done.output)
+
+fn whatTheServerRefusesIsNamed():
+    refuses("selec 1", "42601: syntax error at or near \"selec\"")
+    refuses("select 1 / 0", "22012: division by zero")
+    refuses("copy (select 1) to stdout", "0A000: this driver does not copy")
+    refuses(
+        "select pg_terminate_backend(pg_backend_pid())",
+        "the server has ended the connection: terminating connection due to administrator command"
+    )
+
+fn refuses(command: bytes, why: bytes):
+    done = queried(address("ann:secret", "sslmode=disable"), command, [])
+    test.equal(done, test.Ended("", f"{why}\n", 1), command)
+
+fn aRowOfWhatFailsAtItsEndIsNotShown():
+    asks("drop table if exists child", [], "")
+    asks("drop table if exists parent", [], "")
+    asks("create table parent (n int primary key)", [], "")
+    asks("create table child (n int references parent deferrable initially deferred)", [], "")
+    refuses(
+        "insert into child values (5) returning n",
+        "23503: insert or update on table \"child\" violates foreign key constraint \"child_n_fkey\""
+    )
+    asks("select count(*) from child", [], "0\n")
+
+fn whoeverDoesNotSignInRightIsRefused():
+    signsInWrong(
+        "ann:Secret", "sslmode=disable", "28P01: password authentication failed for user \"ann\""
+    )
+    signsInWrong(
+        "ann", "sslmode=disable", "28000: the server wants a password, and the address has none"
+    )
+    signsInWrong(
+        "old:secret",
+        "sslmode=disable",
+        "28000: the server wants a sign-in with MD5, which this driver does not know"
+    )
+    signsInWrong(
+        "plain:secret",
+        "sslmode=disable",
+        "28000: the server wants the password itself, which goes over TLS only"
+    )
+    signsInWrong(
+        "ann:secret", "options=x", "08001: the address has options, which this driver does not know"
+    )
+
+fn signsInWrong(who: bytes, settings: bytes, why: bytes):
+    done = queried(address(who, settings), "select 1", [])
+    test.equal(done, test.Ended("", f"{why}\n", 1), f"{who} {settings}")
+
+fn connectionsAreEncryptedAndTheServerIsKnown():
+    encrypted = "select current_user, ssl from pg_stat_ssl where pid = pg_backend_pid()"
+    for mode in ["require", "verify-full"]:
+        done = queried(
+            address("ann:secret", f"sslmode={mode}&sslrootcert={roots()}"), encrypted, []
+        )
+        test.equal(done, test.Ended("ann, true\n", "", 0), mode)
+    plain = queried(address("plain:secret", f"sslrootcert={roots()}"), encrypted, [])
+    test.equal(plain, test.Ended("plain, true\n", "", 0))
+    signsInWrong("ann:secret", "", "the connection is lost: the certificate is not good")
+
+fn filesAreKept():
+    asks("drop table if exists files", [], "")
+    mut every: bytes = ""
+    for i in range(256):
+        every.push(i)
+    mut args = [address("ann:secret", "sslmode=disable")]
+    for i in range(100):
+        name: bytes = f"file{i}"
+        test.check(fs.write(name, every) is Ok)
+        args.push(name)
+    kept = test.run(args, program = "examples/pool")
+    test.equal(kept, test.Ended("100 files are kept\n", "", 0))
+    same = "select count(*), count(distinct name) from files where size = 256 and content = decode($1, 'hex') and changed between now() - interval '1 minute' and now() + interval '1 second'"
+    asks(same, [hex.encode(every)], "100, 100\n")
+    test.check(fs.write("new", "") is Ok)
+    args.push("new")
+    again = test.run(args, program = "examples/pool")
+    test.equal(again.output, "1 files are kept\n")
+    test.equal(again.status, 1)
+    test.check(again.errors.contains("file7: 23505: duplicate key value"), again.errors)
+
+fn moneyMovesWholeOrNotAtAll():
+    openAccounts("ann", "bob")
+    test.equal(moved("ann", "bob", "30"), test.Ended("", "", 0))
+    test.equal(moved("ann", "bob", "71"), test.Ended("", "ann has too little\n", 1))
+    test.equal(moved("ann", "eve", "10"), test.Ended("", "eve has no account\n", 1))
+    asks("select name, money from accounts order by name", [], "ann, 70\nbob, 30\n")
+    many: List[Coroutine[test.Ended]] = [
+        spawn moved("bob", "ann", "2"),
+        spawn moved("bob", "ann", "2"),
+        spawn moved("ann", "bob", "5"),
+        spawn moved("ann", "bob", "5"),
+        spawn moved("bob", "ann", "2"),
+        spawn moved("ann", "bob", "5")
+    ]
+    for one in move many:
+        test.equal(one.wait(), test.Ended("", "", 0))
+    asks("select name, money from accounts order by name", [], "ann, 61\nbob, 39\n")
+
+fn openAccounts(rich: bytes, poor: bytes):
+    asks("drop table if exists accounts", [], "")
+    asks("create table accounts (name text primary key, money bigint)", [], "")
+    asks("insert into accounts values ($1, 100), ($2, 0)", [rich.clone(), poor.clone()], "")
+
+fn moved(from: bytes, to: bytes, money: bytes) -> test.Ended:
+    args = [address("ann:secret", "sslmode=disable"), from.clone(), to.clone(), money.clone()]
+    return test.run(args, program = "examples/transaction")
+
+fn roots() -> bytes:
+    return needed("POSTGRES_ROOTS")
+
+fn needed(name: bytes) -> bytes:
+    found = os.environmentVariable(name)
+    if found is None:
+        test.skip(f"a server that tests/run.sh starts, and {name}")
+    return found.value.clone()

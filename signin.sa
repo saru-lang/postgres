@@ -2,6 +2,7 @@ use internal::place
 use internal::scram
 use internal::wire
 use std::crypto::hmac
+use std::crypto::tls
 use std::crypto::x509
 use std::encoding::base64
 use std::encoding::binary
@@ -17,10 +18,10 @@ const notAuthorized = "28000"
 
 type Talk = Silent | NonceSent(nonce: bytes) | ProofSent(signature: bytes) | Settled
 
-fn joined(target: place.Place, limit: time.Duration) -> Result[Conn, driver.Problem]:
+fn joined(target: place.Place, limit: time.Duration) -> Result[Link, driver.Problem]:
     require 0 <= target.port < 65536
-    ensure result.value.did == [] if result is Ok else result.why.isPossible()
-    ensure effects.connects() == 1
+    ensure result is Ok or result.why.isPossible()
+    ensure effects.connectCount() == 1
     match net.connectWithin(place.target(target), limit):
         case Err(why):
             return Err(driver.Lost(why, None))
@@ -34,9 +35,9 @@ fn joined(target: place.Place, limit: time.Duration) -> Result[Conn, driver.Prob
 
 fn entered(
     move line: net.Stream, target: place.Place, limit: time.Duration
-) -> Result[Conn, driver.Problem]:
-    ensure result.value.did == [] if result is Ok else result.why.isPossible()
-    ensure effects.connects() == 0
+) -> Result[Link, driver.Problem]:
+    ensure result is Ok or result.why.isPossible()
+    ensure effects.connectCount() == 0
     mut settings = [
         wire.Setting("user", target.user.clone()),
         wire.Setting("database", target.database.clone()),
@@ -46,7 +47,7 @@ fn entered(
     ]
     if target.applicationName != "":
         settings.push(wire.Setting("application_name", target.applicationName.clone()))
-    mut conn = Conn.over(line, limit)
+    mut conn = Link.over(line, limit)
     match wire.start(settings):
         case None:
             return Err(
@@ -63,11 +64,11 @@ fn secured(
     move line: net.Connection, target: place.Place
 ) -> Result[net.TlsConnection, driver.Problem]:
     ensure result is Ok or result.why.isPossible()
-    ensure effects.connects() == 0
+    ensure effects.connectCount() == 0
     ensure result is Ok implies result.value.to.isSecure and result.value.to.host == target.host
     trusted = try roots(target.trustedFile)
     try askForTls(line)
-    match move line.startTlsWith(target.host, net.ClientTls([], trusted, None, None)):
+    match move line.startTlsWith(target.host, net.ClientTls([], trusted, None, None, tls.Tls12)):
         case Ok(safe):
             return Ok(safe)
         case Err(why):
@@ -75,13 +76,13 @@ fn secured(
 
 fn roots(path: bytes) -> Result[Option[List[x509.Certificate]], driver.Problem]:
     ensure result is Ok or result.why.isPossible()
-    ensure effects.connects() == 0
+    ensure effects.connectCount() == 0
     if path == "":
         return Ok(None)
     content = fs.read(path)
     proof:
-        effects.onlyFiled(effects)
-        effects.aboutFiled(effects.steps())
+        effects.onlyFileAccesses(effects)
+        effects.aboutFileAccesses(effects.steps())
     match content:
         case Ok(data):
             certs = x509.decodeAll(data)
@@ -93,8 +94,8 @@ fn roots(path: bytes) -> Result[Option[List[x509.Certificate]], driver.Problem]:
 
 fn askForTls(line: net.Connection) -> Result[Void, driver.Problem]:
     ensure result is Ok or result.why.isPossible()
-    ensure effects.connects() == 0
-    ensure effects.sent() == [wire.askTls()] and len(effects.received()) <= 1
+    ensure effects.connectCount() == 0
+    ensure effects.sent() == [wire.askTls()] and len(effects.receivedBytes()) <= 1
     match line.write(wire.askTls()):
         case Ok:
             pass

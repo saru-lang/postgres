@@ -182,6 +182,10 @@ pub law commandStays(command: bytes, args: List[Arg]):
             [Prepare(command, kinds(args)), Bind(raws(args), data(args)), Describe, Execute, Sync]
         )
 
+pub law aZeroIsInNoCommand(command: bytes, args: List[Arg]):
+    require 0 in command
+    ensure request(command, args) is None
+
 fn canSend(command: bytes, args: List[Arg]) -> bool:
     return isText(command)
         and len(args) < 0x10000

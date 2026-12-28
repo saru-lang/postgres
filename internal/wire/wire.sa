@@ -349,6 +349,9 @@ lemma isHeard(s: bytes, kind: int, end: int, a: Ask, others: List[Ask]):
     ensure heardAll(s) == Some([a] + others)
     pass
 
+proof aZeroIsInNoCommand(command: bytes, args: List[Arg]):
+    assert not isText(command)
+
 fn isPlain(s: view bytes) -> bool:
     ensure result == isText(s)
     return all(c != 0 for c in s)

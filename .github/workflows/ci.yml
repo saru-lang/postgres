@@ -15,7 +15,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/saru
       - run: saru fmt --check .
-      - run: saru fmt --check tests/live
       - run: saru check .
 
   live:
@@ -35,7 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/saru
-      - run: saru build -o "$RUNNER_TEMP/live" tests/live
       - name: Prepare the server
         run: |
           mkdir "$RUNNER_TEMP/certificates"
@@ -46,17 +44,14 @@ jobs:
           docker exec -u postgres "$SERVER" sh -c 'sh /prepare.sh "$PGDATA" /certificates'
         env:
           SERVER: ${{ job.services.postgres.id }}
-      - run: >-
-          "$RUNNER_TEMP/live" localhost:5432 "$RUNNER_TEMP/certificates/ca.crt" report.xml
+      - run: saru test --strict .
+        env:
+          POSTGRES: localhost:5432
+          POSTGRES_ROOTS: ${{ runner.temp }}/certificates/ca.crt
       - if: failure()
         run: docker logs "$SERVER"
         env:
           SERVER: ${{ job.services.postgres.id }}
-      - if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: report
-          path: report.xml
 
   lint:
     runs-on: ubuntu-24.04
