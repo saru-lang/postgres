@@ -51,20 +51,26 @@ fn heardBy(listener: net.Listener, says: List[bytes]) -> bytes:
             return heard
 
 fn aConnectionThatEndedWhileNobodyUsedItIsNotGivenOut():
+    isReplaced([welcome, f"{row}{end}{farewell}", breakOff])
+
+fn isReplaced(says: List[bytes]):
     listener = net.listen("127.0.0.1:0")
     if listener is Err:
         test.check(false, listener.why.text())
     place = listener.value.address().text()
-    server = spawn pretendTwice(listener.value)
+    server = spawn pretendTwice(listener.value, says)
     at: bytes = f"postgres://ann:secret@{place}/shop?sslmode=disable"
     done = test.run([at], "select 'x'\nselect 'x'\n", program = "examples/script")
     test.equal(done, test.Ended("x\nx\n", "", 0))
     test.equal(server.wait(), 2)
 
-fn pretendTwice(listener: net.Listener) -> int:
-    first = heardBy(listener, [welcome, f"{row}{end}{farewell}", breakOff])
+fn pretendTwice(listener: net.Listener, says: List[bytes]) -> int:
+    first = heardBy(listener, says)
     second = heardBy(listener, [welcome, f"{row}{end}"])
     return (1 if first.contains("select 'x'") else 0) + (1 if second.contains("select 'x'") else 0)
+
+fn aConnectionOfWhichTheServerTookLeaveIsNotGivenOut():
+    isReplaced([welcome, f"{row}{end}{farewell}"])
 
 fn whatBreaksOffHasGivenNothing():
     _ = answers([welcome, row, breakOff], "sslmode=disable", lost("it ended too early"))
