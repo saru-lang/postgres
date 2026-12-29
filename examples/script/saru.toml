@@ -1,6 +1,6 @@
 [package]
 name = "script"
-saru = "0.5.0"
+saru = "0.7.1"
 
 [dependencies]
 postgres = "../.."
