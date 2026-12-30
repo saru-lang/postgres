@@ -1,6 +1,6 @@
 [package]
 name = "query"
-saru = "0.8.1"
+saru = "0.8.2"
 
 [dependencies]
 postgres = "../.."
