@@ -1,3 +1,3 @@
 [package]
 name = "postgres"
-saru = "0.8.5"
+saru = "0.8.6"
