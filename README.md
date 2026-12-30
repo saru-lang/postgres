@@ -13,7 +13,7 @@ The proofs do not cover PostgreSQL. What the server makes of a message is [teste
 
 ## Install
 
-It needs Saru 0.7.1 or later.
+It needs Saru 0.8.0 or later.
 
 ```sh
 saru add -C shop github.com/saru-lang/postgres
