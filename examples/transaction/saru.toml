@@ -1,6 +1,6 @@
 [package]
 name = "transaction"
-saru = "0.8.7"
+saru = "0.8.8"
 
 [dependencies]
 postgres = "../.."
