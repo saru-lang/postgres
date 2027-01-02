@@ -1,6 +1,6 @@
 [package]
 name = "pool"
-saru = "0.8.6"
+saru = "0.8.7"
 
 [dependencies]
 postgres = "../.."
